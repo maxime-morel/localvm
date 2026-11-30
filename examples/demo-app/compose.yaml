@@ -1,0 +1,12 @@
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "9010:9010"
+    # Lets `docker compose up --wait` return only once the service answers.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.build_opener(u.ProxyHandler({})).open('http://127.0.0.1:9010/health', timeout=2)"]
+      interval: 1s
+      timeout: 3s
+      retries: 30

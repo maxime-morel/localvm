@@ -1,0 +1,17 @@
+{
+  "ports": {"guest": 9010},
+  "network": [
+    "registry-1.docker.io:443",
+    "auth.docker.io:443",
+    "production.cloudflare.docker.com:443",
+    "production.cloudfront.docker.com:443",
+    "docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com:443"
+  ],
+  "adapter": {
+    "kind": "commands",
+    "build": ["docker", "compose", "build"],
+    "test": ["docker", "compose", "run", "--rm", "--build", "-T", "app", "python", "-m", "unittest", "-v"],
+    "serve": ["docker", "compose", "up", "-d", "--build", "--wait", "--wait-timeout", "60"],
+    "health": ["python3", "-c", "import urllib.request as u; print(u.build_opener(u.ProxyHandler({})).open('http://127.0.0.1:9010/health', timeout=10).read().decode())"]
+  }
+}

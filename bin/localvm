@@ -1,0 +1,656 @@
+#!/bin/bash
+# localvm: run Claude Code or Codex in a Docker Sandboxes microVM, from the project directory.
+# The lifecycle order and the per-instance lock live here. Configuration is JSON data,
+# validated by the Python helpers of this checkout, never sourced.
+#
+# Copyright (c) 2026 Maxime Morel-Bailly
+# SPDX-License-Identifier: MIT
+# https://github.com/maxime-morel/localvm
+set -euo pipefail
+umask 077
+export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+
+fail() { printf 'refused: %s\n' "$*" >&2; exit 2; }
+
+PROJECT_COMMANDS='init config doctor init-policy list completion help'
+INSTANCE_COMMANDS='agent review apply destroy status shell stop prepare create engine build test serve health agent-smoke copy'
+
+usage() {
+    cat <<'USAGE'
+Usage: localvm [--config FILE] COMMAND [NAME] [OPTIONS]
+
+Run it inside a Git repository. Its configuration is the file in
+~/.config/localvm/projects/ whose "repo" is the repository root;
+--config FILE selects one explicitly.
+
+Project commands:
+  init [--namespace NS] [--mode snapshot|clone]  write a minimal configuration
+  config                                         validate it; show path, mode and binding
+  doctor                                         check everything the first run needs
+  init-policy                                    once, on an sbx install with no VM
+  list [--names]                                 this project's instances
+  completion bash                                print the bash completion script
+  help [COMMAND]                                 this help, or one command's
+
+Instance commands. NAME is short (t1) or full (<namespace>-t1); without NAME,
+the project's only active instance:
+  agent [NAME] [AGENT]  [--commit REF] [--port PORT] [--committed-only]
+                        [--prompt TEXT] [--text-terminal|--fullscreen]
+  review [NAME]         [--no-pager]
+  apply [NAME]          [--allow-control-files] [--ref BRANCH] [--replace]
+  destroy [NAME]        [--confirm NAME]
+  status [NAME]         [--json]
+  shell [NAME]
+  stop [NAME]
+  prepare [NAME]        --agent claude|codex [--commit REF] [--port PORT] [--committed-only]
+  create [NAME]
+  engine|build|test|serve|health [NAME]
+  agent-smoke [NAME]
+  copy SOURCE DEST
+
+A full cycle: localvm agent claude, then review, then git merge localvm/<name>,
+then destroy. Modes: snapshot (default) imports one commit and returns a patch; clone
+mounts the repository read-only and returns commits. In both, apply creates the branch
+localvm/<name> from exactly what you reviewed. Details: localvm help COMMAND.
+Aliases: start=agent, ls=list, cp=copy, ssh=shell.
+Requires Linux, Bash >=4.4, Python >=3.12, Git, flock, sbx v0.54.1 and KVM.
+USAGE
+}
+
+command_help() {
+    case $1 in
+        init) cat <<'HELP'
+localvm init [--namespace NS] [--mode snapshot|clone]
+
+Write a minimal configuration for this repository in ~/.config/localvm/projects/:
+no adapter and no network destination. It never overwrites one.
+
+  --namespace NS   prefix of every instance name (default: the repository folder name)
+  --mode MODE      snapshot (default) or clone
+
+Example: localvm init --mode clone
+HELP
+        ;;
+        config) cat <<'HELP'
+localvm config
+
+Validate the configuration and show its path, mode, namespace, state folder,
+binding hash, adapter and extra control paths.
+
+Example: localvm config
+HELP
+        ;;
+        doctor) cat <<'HELP'
+localvm doctor
+
+Check, read-only, everything the first run needs: Linux, KVM, free disk, the
+environment, the sbx version and sign-in, the sbx host settings, the global
+deny-all policy, the provider sign-ins and the configuration. One line per check,
+with the command that fixes it. Exits non-zero if any check fails.
+
+Example: localvm doctor
+HELP
+        ;;
+        init-policy) cat <<'HELP'
+localvm init-policy
+
+Once, on an sbx install with no sandbox at all: set the global deny-all network
+policy, turn off the sbx host integrations and telemetry, and restart the daemon.
+It refuses while any sandbox exists.
+
+Example: localvm init-policy
+HELP
+        ;;
+        list|ls) cat <<'HELP'
+localvm list [--names]
+
+Show this project's instances: short name, phase, mode, agent, port and VM state.
+Alias: localvm ls.
+
+  --names   print only the short names of active instances, from the state files
+            (no sbx call); silent outside a repository. Used by completion.
+
+Example: localvm list
+HELP
+        ;;
+        completion) cat <<'HELP'
+localvm completion bash
+
+Print the bash completion script. It completes commands, options and the names
+of this project's active instances. install.sh sets it up.
+
+Example: source <(localvm completion bash)
+HELP
+        ;;
+        help) cat <<'HELP'
+localvm help [COMMAND]
+
+Show the overview, or the help of one command. COMMAND --help and -h do the same.
+
+Example: localvm help review
+HELP
+        ;;
+        agent|start) cat <<'HELP'
+localvm agent [NAME] [AGENT] [--commit REF] [--port PORT] [--committed-only]
+                           [--prompt TEXT] [--text-terminal|--fullscreen]
+
+Open the agent in the VM, in this terminal. When NAME has no state yet, agent
+first prepares it (AGENT is then required) and creates its VM. Without NAME:
+the only active instance, or a new t<N> when there is none and AGENT is given.
+On an existing instance, AGENT (or --agent) must match the saved agent;
+changing the agent requires a new instance. agent does not launch your application:
+use serve for that, after exiting the agent session.
+It needs a terminal and refuses before anything else without one; scripts use
+prepare, create and agent-smoke.
+With one existing instance, localvm agent needs neither NAME nor AGENT: it
+uses the instance's saved agent, also shown by localvm list. There is no default
+between Claude and Codex for a new instance; choose once with codex or claude.
+Examples: agent codex; agent t2 codex; agent t2; agent.
+The bare words codex and claude select the agent; use a full instance name to
+address an instance whose short name is one of those words.
+start is a compatibility alias for agent.
+
+  AGENT             codex or claude; choose for a new instance, check for an existing one
+  --agent AGENT     compatibility spelling of AGENT; do not combine both spellings
+  --commit REF      snapshot mode: the commit to import (default HEAD)
+  --port PORT       host loopback port (default: the first free one of the range)
+  --committed-only  accept a dirty working tree; only the commit is used
+  --prompt TEXT     first message to the agent
+  --text-terminal   Codex only: explicit spelling of the default scrollback mode
+  --fullscreen      Codex only: opt into the alternate-screen interface instead
+
+Example: localvm agent codex
+HELP
+        ;;
+        review) cat <<'HELP'
+localvm review [NAME] [--no-pager]
+
+Take a fresh copy of the VM's work and show it: files, commits (clone mode),
+the control-file warning and the diff, in less, or as plain text. On a terminal
+it then asks whether to apply it.
+
+  --no-pager   print the review instead of paging it
+
+Example: localvm review t1
+HELP
+        ;;
+        apply) cat <<'HELP'
+localvm apply [NAME] [--allow-control-files] [--ref BRANCH] [--replace]
+
+Create the branch localvm/<name> from exactly the last review, without touching
+your working tree, index or HEAD. Then merge it yourself. Control files are
+refused without --allow-control-files, and an existing localvm/<name> branch
+without --replace; on a terminal you may type yes instead of either.
+
+  --allow-control-files   accept reviewed changes to hooks, CI, build or agent files
+  --ref BRANCH            clone mode: the VM branch to apply when several have commits
+  --replace               move an existing localvm/<name> branch to this review
+
+Example: localvm apply t1, then git merge localvm/<namespace>-t1
+HELP
+        ;;
+        destroy) cat <<'HELP'
+localvm destroy [NAME] [--confirm NAME]
+
+Delete the VM and everything in it. It first checks its current code changes:
+no prior review is needed when there are none. Changed files or new commits
+need a matching review; pending clone edits and unfetched commits are refused.
+A stopped VM may restart for this check. Ignored runtime data is also deleted:
+export it with copy first. On a terminal it asks you to type the name; without one,
+pass --confirm with the short or full name. Then it deletes the localvm/<name>
+branch and the refs/sandboxes/<name>/ refs whose commit another local branch
+contains (merge first); it keeps and names the others.
+
+  --confirm NAME   confirm without a question
+
+Example: localvm destroy t1 --confirm t1
+HELP
+        ;;
+        status) cat <<'HELP'
+localvm status [NAME] [--json]
+
+Show the instance: phase, mode, agent, port, VM state, review, and what to do next.
+
+  --json   the same facts as JSON, for scripts
+
+Example: localvm status t1
+HELP
+        ;;
+        shell|ssh) cat <<'HELP'
+localvm shell [NAME]
+
+Open a shell in the VM, in the agent's working directory, as the agent's user.
+Use it to inspect the work or discard what you do not want. It needs a terminal.
+Alias: localvm ssh (the same sbx shell; no SSH server or port is used).
+
+Example: localvm shell t1
+HELP
+        ;;
+        stop) cat <<'HELP'
+localvm stop [NAME]
+
+Stop the VM and keep everything in it. agent, review and the development
+commands start it again.
+
+Example: localvm stop t1
+HELP
+        ;;
+        prepare) cat <<'HELP'
+localvm prepare [NAME] --agent claude|codex [--commit REF] [--port PORT] [--committed-only]
+
+Record a new instance without creating its VM, for scripts. agent does this for
+you. Without NAME, the next t<N>. Names are never reused.
+
+  --agent AGENT     claude or codex
+  --commit REF      snapshot mode: the commit to import (default HEAD)
+  --port PORT       host loopback port (default: the first free one of the range)
+  --committed-only  accept a dirty working tree; only the commit is used
+
+Example: localvm prepare t2 --agent codex
+HELP
+        ;;
+        create) cat <<'HELP'
+localvm create [NAME]
+
+Create and bootstrap the VM of a prepared instance, without an agent session.
+agent does this for you.
+
+Example: localvm create t2
+HELP
+        ;;
+        serve) cat <<'HELP'
+localvm serve [NAME]
+
+Launch your application inside an existing VM using the configured serve command.
+This opens no agent session. The configuration decides whether the application
+runs in the background and whether it is rebuilt; serve prints its published URL
+after the command succeeds.
+
+Exit the agent session before running serve: one command at a time per instance.
+Exiting the agent keeps the VM and your work. An application already running in
+the background can remain accessible while you open the agent again with agent.
+
+Example: localvm serve t1, then localvm agent t1
+HELP
+        ;;
+        engine|build|test|health) cat <<'HELP'
+localvm engine|build|test|serve|health [NAME]
+
+Run the adapter command of the configuration inside the VM. engine checks that
+the VM's Docker Engine is not the host's. All refuse without an adapter.
+
+Example: localvm test t1
+HELP
+        ;;
+        copy|cp) cat <<'HELP'
+localvm copy SOURCE DEST
+
+Copy a file or directory between your host and an existing VM, under its lock.
+Alias: localvm cp.
+Use vm:PATH for the project's only active instance, or t1:PATH to select one.
+Guest paths are relative to its project workspace, or absolute within it.
+Host paths are relative to this terminal's directory. Exactly one side must be
+a VM path. A trailing slash creates a destination directory if it is absent;
+an existing directory receives the source's basename. Nothing is merged or replaced.
+
+Exit the agent first. Symlinks, hardlinks, special files, Git/credential folders
+and potential uploaded secrets are refused. Limit: 1 GiB and 50000 entries per copy.
+Exports into a Git repository must go to an ignored path, never tracked source.
+Use review and apply to bring code back. Runtime data is lost on destroy unless exported.
+
+Example: localvm copy ./data/runs/run-a vm:data/runs/
+HELP
+        ;;
+        agent-smoke) cat <<'HELP'
+localvm agent-smoke [NAME]
+
+Ask the agent for a fixed marker, without a terminal, to check its sign-in.
+
+Example: localvm agent-smoke t1
+HELP
+        ;;
+        *) fail "no help for $1; see localvm help";;
+    esac
+}
+
+completion() {
+    cat <<'COMPLETION'
+_localvm() {
+    local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]} command='' position=0 i
+    local -a config=()
+    for ((i = 1; i < COMP_CWORD; i++)); do
+        if [[ ${COMP_WORDS[i]} == --config ]]; then config=(--config "${COMP_WORDS[i+1]}"); ((i++)); continue; fi
+        command=${COMP_WORDS[i]}; position=$i; break
+    done
+    case $command in
+        start) command=agent;; ls) command=list;; cp) command=copy;; ssh) command=shell;;
+    esac
+    case $prev in
+        --config) mapfile -t COMPREPLY < <(compgen -f -- "$cur"); return;;
+        --agent) mapfile -t COMPREPLY < <(compgen -W 'claude codex' -- "$cur"); return;;
+        --mode) mapfile -t COMPREPLY < <(compgen -W 'snapshot clone' -- "$cur"); return;;
+        --confirm) mapfile -t COMPREPLY < <(compgen -W "$(localvm "${config[@]}" list --names 2>/dev/null)" -- "$cur"); return;;
+        --commit|--port|--prompt|--ref|--namespace) COMPREPLY=(); return;;
+    esac
+    local words='' names=''
+    case $command in
+        agent|start|review|apply|destroy|status|shell|stop|create|engine|build|test|serve|health|agent-smoke)
+            if ((COMP_CWORD == position + 1)); then names=$(localvm "${config[@]}" list --names 2>/dev/null); fi;;
+    esac
+    case $command in
+        '') words='--config init config doctor init-policy list ls completion help agent review apply destroy
+                   status shell ssh stop prepare create engine build test serve health agent-smoke copy cp';;
+        help) words='init config doctor init-policy list ls completion help agent review apply destroy
+                     status shell ssh stop prepare create engine build test serve health agent-smoke copy cp';;
+        init) words='--namespace --mode';;
+        list) words='--names';;
+        agent|start)
+            words='--agent --commit --port --committed-only --prompt --text-terminal --fullscreen'
+            local provider_selected=false
+            for ((i = position + 1; i < COMP_CWORD; i++)); do
+                case ${COMP_WORDS[i]} in
+                    --prompt|--port|--commit) ((i++));;
+                    --agent|codex|claude) provider_selected=true;;
+                esac
+            done
+            if ! $provider_selected; then words="codex claude $words"; fi;;
+        prepare) words='--agent --commit --port --committed-only';;
+        status) words='--json';;
+        review) words='--no-pager';;
+        apply) words='--allow-control-files --ref --replace';;
+        destroy) words='--confirm';;
+        completion) words='bash';;
+        copy) mapfile -t COMPREPLY < <(compgen -f -- "$cur"); return;;
+    esac
+    mapfile -t COMPREPLY < <(compgen -W "$names $words" -- "$cur")
+}
+complete -F _localvm localvm
+COMPLETION
+}
+
+main() {
+    # Resolve the checkout through the install symlink: code is loaded only from there,
+    # never from the current directory or the project repository.
+    local tool_dir
+    tool_dir=$(dirname -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")")
+    [[ ${BASH_VERSINFO[0]} -gt 4 || ( ${BASH_VERSINFO[0]} -eq 4 && ${BASH_VERSINFO[1]} -ge 4 ) ]] \
+        || fail 'Bash >=4.4 required'
+    config=
+    if [[ ${1:-} == --config ]]; then
+        [[ $# -ge 3 && -n $2 ]] || fail '--config needs a file and a command'
+        config=$2
+        shift 2
+    fi
+    action=${1:-help}
+    [[ $# -eq 0 ]] || shift
+    # Aliases: every later step sees the full command name.
+    case $action in
+        start) action=agent;; ls) action=list;; cp) action=copy;; ssh) action=shell;;
+    esac
+    case "$action" in
+        help|--help|-h)
+            if [[ $# -eq 0 ]]; then usage; exit 0; fi
+            [[ $# -eq 1 ]] || fail 'usage: localvm help [COMMAND]'
+            if [[ $1 == --help || $1 == -h ]]; then command_help help; else command_help "$1"; fi
+            exit 0;;
+    esac
+    instance_command=false
+    if [[ " $INSTANCE_COMMANDS " == *" $action "* ]]; then
+        instance_command=true
+    elif [[ " $PROJECT_COMMANDS " != *" $action "* ]]; then
+        fail "unknown command: $action; see localvm help"
+    fi
+    name='' positional_agent=''
+    copy_source='' copy_target=''
+    if [[ $action == copy ]]; then
+        if [[ ${1:-} == --help || ${1:-} == -h ]]; then command_help copy; exit 0; fi
+        [[ $# -eq 2 ]] || fail 'usage: localvm copy SOURCE DEST; see localvm help copy'
+        copy_source=$1; copy_target=$2
+        shift 2
+    elif $instance_command && [[ $action != agent && $# -ge 1 && $1 != -* ]]; then name=$1; shift; fi
+    if [[ $action == completion ]]; then
+        [[ ${1:-} != --help && ${1:-} != -h ]] || { command_help completion; exit 0; }
+        [[ $# -eq 1 && $1 == bash ]] || fail 'usage: localvm completion bash'
+        completion
+        exit 0
+    fi
+    declare -A accepted=(
+        [init]='--namespace --mode' [list]='--names' [status]='--json'
+        [prepare]='--agent --commit --port --committed-only'
+        [agent]='--agent --commit --port --committed-only --prompt --text-terminal --fullscreen'
+        [review]='--no-pager' [apply]='--allow-control-files --ref --replace' [destroy]='--confirm')
+    declare -A options=()
+    while [[ $# -gt 0 ]]; do
+        option=$1
+        if [[ $option == --help || $option == -h ]]; then command_help "$action"; exit 0; fi
+        if [[ $action == agent && $option != -* ]]; then
+            if [[ $option == codex || $option == claude ]]; then
+                [[ -z $positional_agent ]] || fail 'choose only one agent: codex or claude'
+                positional_agent=$option
+            elif [[ -z $name && -z $positional_agent ]]; then
+                name=$option
+            else
+                fail 'usage: localvm agent [NAME] [codex|claude] [OPTIONS]'
+            fi
+            shift
+            continue
+        fi
+        [[ " ${accepted[$action]:-} " == *" $option "* ]] \
+            || fail "unexpected argument for $action: $option; see localvm help $action"
+        [[ -z ${options[$option]+set} ]] || fail "duplicate $option"
+        case "$option" in
+            --committed-only|--text-terminal|--fullscreen|--no-pager|--allow-control-files|--replace|--json|--names)
+                options[$option]=true; shift;;
+            *) [[ $# -ge 2 ]] || fail "$option needs a value"; options[$option]=$2; shift 2;;
+        esac
+    done
+    [[ -z $positional_agent || -z ${options[--agent]+set} ]] || fail 'use AGENT or --agent, not both'
+    agent=${options[--agent]:-$positional_agent}
+    commit=${options[--commit]:-HEAD}
+    port=${options[--port]:-}
+    confirm=${options[--confirm]:-}
+    prepare_given=false
+    for option in --commit --port --committed-only; do
+        if [[ -n ${options[$option]+set} ]]; then prepare_given=true; fi
+    done
+    if [[ $action == prepare || -n $agent || -n ${options[--agent]+set} ]]; then
+        [[ $agent == claude || $agent == codex ]] || fail "$action needs --agent claude|codex"
+    fi
+    [[ -n $commit && $commit != -* ]] || fail '--commit needs a commit or ref'
+    [[ -z $port || $port =~ ^[0-9]+$ ]] || fail '--port must be a number'
+    # Before any side effect: agent would otherwise prepare and create a new instance, then refuse.
+    [[ -z ${options[--text-terminal]:-} || -z ${options[--fullscreen]:-} ]] \
+        || fail '--text-terminal and --fullscreen cannot be combined'
+    if [[ ( -n ${options[--text-terminal]:-} || -n ${options[--fullscreen]:-} ) && -n $agent && $agent != codex ]]; then
+        fail 'terminal mode options are only supported for Codex'
+    fi
+    if [[ ( $action == agent || $action == shell ) && ( ! -t 0 || ! -t 1 ) ]]; then
+        if [[ $action == agent ]]; then
+            fail 'agent needs a terminal; scripts use localvm prepare --agent claude|codex, then create and agent-smoke'
+        fi
+        fail 'shell needs a terminal'
+    fi
+    for dependency in python3 git flock mktemp; do
+        command -v "$dependency" >/dev/null || fail "missing dependency: $dependency"
+    done
+    python3 -c 'import sys; sys.exit(sys.version_info < (3,12))' || fail 'Python >=3.12 required'
+    instance=-
+    helper() { python3 -I "$tool_dir/localvm/host.py" "$config" "$instance" "$@"; }
+    case "$action" in
+        init)
+            [[ -z $config ]] || fail 'init writes the default configuration; it takes no --config'
+            helper init "${options[--namespace]:-}" "${options[--mode]:-snapshot}"
+            exit 0;;
+        # Both report problems themselves, so they need no validated configuration first.
+        doctor) helper doctor; exit 0;;
+        list) if [[ -n ${options[--names]:-} ]]; then helper names; exit 0; fi;;
+    esac
+    context_file=$(mktemp)
+    trap 'rm -f -- "$context_file"' EXIT
+    helper context > "$context_file"
+    mapfile -d '' -t context < "$context_file"
+    [[ ${#context[@]} -eq 7 ]] || fail 'incomplete validated context'
+    # Every later step uses the configuration that was validated here.
+    config=${context[0]}
+    state_root=${context[1]}
+    cpus=${context[2]}
+    memory=${context[3]}
+    guest_port=${context[4]}
+    mode=${context[5]}
+    repo=${context[6]}
+    case "$action" in
+        config|list) helper "$action"; exit 0;;
+        init-policy)
+            helper init-guard
+            helper transport-global policy init deny-all
+            helper init-settings
+            helper transport-global daemon restart
+            exit 0;;
+    esac
+    # Which instance: a short or full NAME, or the only active one. Resolving needs the
+    # configuration and the state files, and takes no lock; the lock is on the result.
+    if [[ $action == copy ]]; then
+        helper copy-name "$copy_source" "$copy_target" > "$context_file"
+        mapfile -d '' -t copy_names < "$context_file"
+        [[ ${#copy_names[@]} -eq 1 ]] || fail 'incomplete copy instance selection'
+        name=${copy_names[0]}
+    fi
+    helper resolve "$action" "$name" "$agent" "$prepare_given" > "$context_file"
+    mapfile -d '' -t resolved < "$context_file"
+    [[ ${#resolved[@]} -eq 3 && ${resolved[0]} =~ ^[a-z0-9-]+$ ]] || fail 'incomplete instance resolution'
+    instance=${resolved[0]}
+    short=${resolved[1]}
+    new=${resolved[2]}
+    if [[ $action == destroy ]]; then
+        if [[ -n $confirm ]]; then
+            [[ $confirm == "$instance" || $confirm == "$short" ]] || fail "destroy needs --confirm $short"
+        elif [[ ! -t 0 || ! -t 1 ]]; then
+            fail "destroy needs --confirm $short"
+        fi
+    fi
+    # Hold one lock for the entire lifecycle action, including interactive sessions.
+    # The state paths and the lock's non-symlink status were checked by the resolve step.
+    # The holder writes its command in the file, so a refused command can say what to do.
+    lock_file="$state_root/.$instance.lock"
+    exec {lock_fd}<> "$lock_file"
+    if ! flock -n "$lock_fd"; then
+        holder=
+        read -r holder < "$lock_file" || true
+        case $holder in
+            session)
+                if [[ $action == serve ]]; then
+                    fail "Cannot run serve on $short while its agent session is open.
+Exit the agent first; the VM and your work remain available.
+Then run: localvm serve $short"
+                fi
+                fail "$short is in use by localvm agent (the agent session); quit it first";;
+            shell) fail "$short is in use by localvm shell; exit that shell first";;
+        esac
+        if [[ " $INSTANCE_COMMANDS " == *" $holder "* ]]; then
+            fail "$short is in use by localvm $holder; wait for it to finish, then retry"
+        fi
+        fail "$short has an operation in progress; wait for it to finish, then retry"
+    fi
+    printf '%s\n' "$action" > "$lock_file"
+    # Emptied on exit, still under the lock: the next holder never inherits a stale name.
+    trap 'rm -f -- "$context_file"; : > "$lock_file"' EXIT
+    if [[ $action == prepare || ( $action == agent && $new == new ) ]]; then
+        helper prepare "$agent" "$commit" "$port" "${options[--committed-only]:-false}"
+        if [[ $action == prepare ]]; then printf 'next: localvm create %s\n' "$short"; exit 0; fi
+    fi
+    read_fields() {
+        helper fields > "$context_file"
+        mapfile -d '' -t fields < "$context_file"
+        [[ ${#fields[@]} -eq 5 ]] || fail 'incomplete instance fields'
+        agent=${fields[0]}; phase=${fields[1]}; port=${fields[2]}; vm_id=${fields[3]}; kit=${fields[4]}
+    }
+    read_fields
+    if [[ ( -n ${options[--text-terminal]:-} || -n ${options[--fullscreen]:-} ) && $agent != codex ]]; then
+        fail 'terminal mode options are only supported for Codex'
+    fi
+    if [[ $action == create || $action == agent ]]; then
+        helper create-guard
+        if [[ -z $vm_id ]]; then
+            create_args=(create --name "$instance")
+            if [[ $mode == clone ]]; then create_args+=(--clone); fi
+            create_args+=(--skills=off --static-mcp=none --cpus "$cpus" --memory "$memory"
+                          --publish "127.0.0.1:$port:$guest_port" "$kit")
+            if [[ $mode == clone ]]; then create_args+=("$repo"); fi
+            helper transport "${create_args[@]}"
+            helper record-created
+        fi
+        helper network
+        helper envelope
+        read_fields
+        if [[ $phase == created ]]; then
+            helper seed
+            helper engine-check report
+            helper ready
+        fi
+        read_fields
+        [[ $phase == ready ]] || fail 'incomplete bootstrap; VM preserved'
+        if [[ $action == create ]]; then
+            printf 'ready: %s\nnext: localvm agent %s\n' "$short" "$short"
+            exit 0
+        fi
+        helper auth
+        helper engine-check quiet
+        agent_args=()
+        if [[ $agent == codex ]]; then
+            if [[ -n ${options[--fullscreen]:-} ]]; then
+                agent_args+=(-c 'tui.alternate_screen="always"')
+            else
+                agent_args+=(--no-alt-screen -c 'tui.copy_on_select="never"')
+            fi
+        fi
+        # Each official kit supplies its own bypass flag through its run options
+        # (sbx kit inspect: claude --dangerously-skip-permissions); never duplicate it here.
+        if [[ -n ${options[--prompt]+set} ]]; then agent_args+=(-- "${options[--prompt]}"); fi
+        printf 'session\n' > "$lock_file"
+        printf 'Opening %s in %s (%s).\n' "$agent" "$short" "$instance"
+        helper interactive "${agent_args[@]}"
+        printf 'next: localvm review %s\n' "$short"
+        exit 0
+    fi
+    case "$action" in
+        status) if [[ -n ${options[--json]:-} ]]; then helper status --json; else helper status; fi;;
+        stop)
+            helper idle
+            helper transport stop "$instance"
+            printf 'next: localvm agent %s to resume, or localvm review %s\n' "$short" "$short";;
+        review)
+            helper quiet
+            helper envelope
+            if [[ -n ${options[--no-pager]:-} ]]; then helper review --no-pager; else helper review; fi;;
+        apply) helper apply "${options[--allow-control-files]:-false}" "${options[--ref]:-}" "${options[--replace]:-false}";;
+        shell)
+            helper envelope
+            helper shell
+            printf 'next: localvm review %s\n' "$short";;
+        copy) helper envelope; helper copy "$copy_source" "$copy_target";;
+        destroy)
+            helper vm-exists > "$context_file"
+            mapfile -d '' -t exists < "$context_file"
+            if [[ ${exists[0]:-} == no ]]; then
+                # Never created, or already gone from sbx: there is no VM to delete.
+                helper delete-guard "$confirm"
+            else
+                helper quiet
+                helper envelope
+                helper delete-guard "$confirm"
+                printf 'Deleting %s: its VM, images, containers and ALL runtime data.\n' "$short"
+                helper transport rm --force "$instance"
+            fi
+            helper removed
+            printf 'next: localvm agent %s, for a new instance\n' "$agent";;
+        agent-smoke) helper envelope; helper auth; helper engine-check quiet; helper smoke;;
+        *)
+            helper envelope
+            helper development "$action"
+            if [[ $action == serve || $action == health ]]; then
+                printf 'Published on the host loopback only: http://127.0.0.1:%s/\n' "$port"
+            fi;;
+    esac
+}
+
+main "$@"

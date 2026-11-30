@@ -1,0 +1,93 @@
+# Copyright (c) 2026 Maxime Morel-Bailly
+# SPDX-License-Identifier: MIT
+"""Per-session instructions and VM adapter helpers, outside the reviewed workspace."""
+from __future__ import annotations
+
+import contextlib
+import json
+from pathlib import Path
+import re
+import tempfile
+
+from localvm import vm
+from localvm.snapshot import Refusal
+
+
+def instructions(state, runner=''):
+    lines = [
+        'You are working inside a localvm Docker Sandboxes VM.',
+        f'Project workspace: {state["workdir"]}. All edits and Docker operations stay inside this VM.',
+        'Read the project AGENTS.md and relevant skills, preserving its scope, test and authorization rules.',
+        'Adapt host-specific paths and Git workflow to the VM context below.',
+        'The localvm CLI runs on the operator host, not inside this VM. Do not install or nest it here.',
+        'The operator brings your work back with localvm review, localvm apply and a separate host merge.',
+        'Do not attempt to merge into the host repository, access its Docker daemon or change its configuration.',
+    ]
+    if state['mode'] == 'snapshot':
+        lines += [
+            'Snapshot mode: only one source commit was imported, not the host branches or Git history.',
+            'A main branch is not guaranteed to exist. Do not run main..HEAD or require merging into main here.',
+            f'The VM base is {state["base"]}; compare your work against that commit.',
+            'Work on the current sandbox branch or create a task branch from it, not from a missing main.',
+            'Both committed and uncommitted workspace edits are included in snapshot review.',
+            'A guest commit is fine, but does not apply anything on the host.',
+        ]
+    else:
+        lines += [
+            'Clone mode: commit completed work on a local VM branch; only commits are returned by review.',
+            'The read-only source mount is an input; work in the private clone workspace.',
+        ]
+    if runner:
+        lines += [
+            'Use these configured development commands inside the VM, from the project workspace:',
+            *[f'  {action}: python3 {runner} {action}' for action in ('build', 'test', 'serve', 'health')],
+            'They use this VM\'s private Docker engine and the adapter environment, without loading a host .env.',
+            'For project test scripts invoked directly, preserve the configured adapter environment.',
+            'Compose-backed scripts may require the prefix env UID="$(id -u)" GID="$(id -g)".',
+            'Source edits or Git commits alone do not update a running image.',
+            'After a UI/runtime change, check for running jobs, then rebuild/restart with the serve command',
+            'and verify health and the changed response. If a job is active, defer restart and tell the operator.',
+            f'Operator browser URL: http://127.0.0.1:{state["port"]}/ (host loopback, not the guest URL).',
+            'Use the configured health command for the guest endpoint. Report the rebuild and checks performed.',
+        ]
+    else:
+        lines.append('No project adapter is configured; inspect the project docs for development commands inside the VM.')
+    return '\n'.join(lines)
+
+
+def arguments(agent, text):
+    if agent == 'codex':
+        # JSON string escaping is valid TOML basic-string escaping, passed as a literal argv value.
+        return ['-c', 'developer_instructions=' + json.dumps(text, ensure_ascii=False)]
+    return ['--append-system-prompt', text]
+
+
+@contextlib.contextmanager
+def session(directory, state):
+    remote = ''
+    try:
+        runner = ''
+        if state.get('adapter'):
+            with tempfile.TemporaryDirectory(prefix='agent-', dir=directory) as raw:
+                data = Path(raw) / 'session.json'
+                data.write_text(json.dumps({'workdir': state['workdir'], 'host_engine': state.get('host_engine', ''),
+                                            'adapter': state['adapter']}))
+                # sbx cp retains numeric ownership; the VM's agent UID can differ from the host UID.
+                # The containing host directory stays private, and the guest directory is private too.
+                data.chmod(0o644)
+                remote = vm.guest(state, 'mktemp', '-d', '/tmp/localvm-session-XXXXXXXXXX').decode().strip()
+                if not re.fullmatch(r'/tmp/localvm-session-[a-zA-Z0-9]{10}', remote):
+                    remote = ''
+                    raise Refusal('unrecognized guest session staging path')
+                for source, target in ((vm.GUEST / 'guest_common.py', 'sandbox_guest_common.py'),
+                                       (vm.GUEST / 'commands.py', 'sandbox_commands.py'),
+                                       (vm.GUEST / 'dev.py', 'dev.py'), (data, 'session.json')):
+                    vm.sbx('cp', str(source), state['name'] + ':' + remote + '/' + target)
+                runner = remote + '/dev.py'
+        yield arguments(state['agent'], instructions(state, runner))
+    finally:
+        if remote:
+            try:
+                vm.guest(state, 'rm', '-rf', '--', remote)
+            except Refusal:
+                print(f'note: session helper remains in {state["name"]}:{remote}')

@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "mode": "snapshot",
+  "repo": "",
+  "namespace": "",
+  "ports": {"guest": 8080, "min": 18400, "max": 18499},
+  "resources": {"cpus": 2, "memory": "2g"},
+  "agents": {
+    "claude": "docker.io/sbx/claude:latest",
+    "codex": "docker.io/sbx/codex:latest"
+  },
+  "network": []
+}

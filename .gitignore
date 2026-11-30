@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Editors
+*.swp
+*~
+.idea/
+.vscode/
+
+# localvm configurations and state belong outside the repository
+# (~/.config/localvm and ~/.local/state/localvm); never commit local copies.
+/*.json
+state.json
+*.patch
+*.lock
+*.tar
+
+# Terminal recordings
+*.cast

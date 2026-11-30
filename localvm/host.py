@@ -1,0 +1,778 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Maxime Morel-Bailly
+# SPDX-License-Identifier: MIT
+"""Private data and guard operations behind bin/localvm; the lifecycle order lives in Bash.
+
+Called as: host.py CONFIG INSTANCE OPERATION [ARGS...], where an empty CONFIG
+means the configuration of the current repository and INSTANCE is '-' for
+project-wide operations.
+"""
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import uuid
+
+# bin/localvm runs this file with python3 -I: only this checkout is importable,
+# never the current directory or the project repository.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from localvm import agent_context, clone, copying, project, prompt, review, vm as dev  # noqa: E402
+from localvm.snapshot import Refusal, archive, git, operator_identity  # noqa: E402
+
+PREPARE_OPTIONS = '--commit, --port or --committed-only'
+
+
+def emit(*values):
+    for value in values:
+        sys.stdout.buffer.write(str(value).encode() + b'\0')
+
+
+def idle(directory, state):
+    info = dev.owned(directory, state)
+    if info.get('sessions') != 0:
+        raise Refusal('an agent or exec session is open in this VM; close it first')
+    return info
+
+
+def quiet(config, directory, state):
+    info = idle(directory, state)
+    if state.get('phase') != 'ready':
+        raise Refusal(f'the instance is {state.get("phase")}, not ready; '
+                      f'run localvm create {project.short(config, state["name"])}')
+    return info
+
+
+def init_guard():
+    dev.requirements()
+    if dev.names():
+        raise Refusal('init-policy requires NO existing sbx instances; settings left intact')
+
+
+def expected_create(config, state):
+    argv = ['create', '--name', state['name'], *(['--clone'] if state['mode'] == 'clone' else []),
+            '--skills=off', '--static-mcp=none',
+            '--cpus', str(config['resources']['cpus']), '--memory', config['resources']['memory'],
+            '--publish', f"127.0.0.1:{state['port']}:{config['ports']['guest']}",
+            config['agents'][state['agent']]]
+    return argv + ([state['repo']] if state['mode'] == 'clone' else [])
+
+
+def transport_arguments(config, state, args):
+    """Bind even private transport calls to this exact instance and fixed options."""
+    instance = state['name']
+    if args not in (expected_create(config, state), ['run', '-d', '--name', instance],
+                    ['stop', instance], ['rm', '--force', instance]):
+        raise Refusal('transport arguments differ from this project instance/envelope')
+
+
+def left_nothing(state):
+    """After sbx create exited with an error: no VM of that name and, in clone mode, no remote."""
+    try:
+        if state['name'] in dev.names():
+            return False
+        return state['mode'] != 'clone' or not clone.has_remote(Path(state['repo']), state['name'])
+    except (Refusal, OSError, ValueError):
+        return False
+
+
+def release_failed_create(config, directory, state):
+    """Return to 'prepared' only when sbx itself failed and left nothing behind.
+
+    A timeout, an interruption, or any trace of the VM keeps 'creating', which
+    refuses every retry until the operator has checked sbx by hand.
+    """
+    if not left_nothing(state):
+        print('sbx create failed and may have left a VM or a remote behind; the instance stays in '
+              'creating (README: "Recovering an interrupted creation")', file=sys.stderr)
+        return
+    state['phase'] = 'prepared'
+    dev.save(directory, state)
+    short = project.short(config, state['name'])
+    print(f'sbx create failed and left no VM; {short} is prepared again; retry with localvm create {short}',
+          file=sys.stderr)
+
+
+def reserved_ports(own_directory):
+    """Ports of every live instance of every project: a stopped VM does not bind its port,
+    so the loopback check alone would hand it to another project."""
+    home = project.state_home()
+    roots = sorted(p for p in home.iterdir() if p.is_dir()) if home.is_dir() else []
+    return {saved.get('port') for root in roots for directory, saved in project.saved_states(root)
+            if directory != own_directory and saved.get('phase') != 'removed'}
+
+
+@contextlib.contextmanager
+def port_lock():
+    """One choice of port at a time, across projects; the per-instance lock does not cover that."""
+    home = project.state_home()
+    project.no_links(home)
+    home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path = home / '.ports.lock'
+    project.no_links(path)
+    with path.open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def choose_port(config, directory, requested):
+    """The requested port, or the first free one of the range that no other state reserves."""
+    reserved = reserved_ports(directory)
+    if requested:
+        port = int(requested)
+        project.check_port(config, port)
+        if port in reserved:
+            raise Refusal(f'port {port} is reserved by another instance; omit --port to pick a free one')
+        dev.port_check(port)
+        return port
+    for port in range(config['ports']['min'], config['ports']['max'] + 1):
+        if port in reserved:
+            continue
+        try:
+            dev.port_check(port)
+        except Refusal:
+            continue
+        return port
+    raise Refusal('no free port in ports.min..max; widen the range or destroy instances')
+
+
+def active(root) -> list[str]:
+    return [state.get('name') for _, state in project.saved_states(root) if state.get('phase') != 'removed']
+
+
+def next_name(config, root) -> str:
+    """The next t<N> after every t<N> ever used here, removed ones included: names are never reused."""
+    pattern = re.compile(re.escape(config['namespace']) + r'-t([0-9]{1,6})')
+    used = [int(m[1]) for d in (root.iterdir() if root.is_dir() else ()) if (m := pattern.fullmatch(d.name))]
+    return f'{config["namespace"]}-t{max(used, default=0) + 1}'
+
+
+def resolve(config, root, action, value, agent, prepare_given):
+    """The full instance name a command acts on, its short form, and whether it has no state yet."""
+    if action in ('engine', 'build', 'test', 'serve', 'health') and not config.get('adapter'):
+        raise Refusal(f'no adapter in {config["config"]}; see README')
+    names = active(root)
+    if value:
+        instance = project.expand(config, value)
+    elif action == 'prepare' or (action == 'agent' and agent and not names):
+        instance = next_name(config, root)
+    elif len(names) == 1:
+        instance = project.name(config, names[0])
+    elif not names:
+        raise Refusal('no active instance; start one with: localvm agent codex (or claude)')
+    else:
+        raise Refusal('several active instances: ' + ', '.join(project.short(config, n) for n in names)
+                      + f'; name one, as in: localvm {action} {project.short(config, names[0])}')
+    short = project.short(config, instance)
+    directory = root / instance
+    # Bash opens this lock file next; it must not be a planted link.
+    project.no_links(root / ('.' + instance + '.lock'))
+    project.no_links(directory)
+    state_file = directory / 'state.json'
+    project.no_links(state_file)
+    exists = state_file.exists()
+    # Read without the binding check: a removed instance of an older configuration is still removed.
+    if exists and action != 'status' and json.loads(state_file.read_text()).get('phase') == 'removed':
+        raise Refusal(f'{short} was destroyed, and names are never reused; '
+                      'start a new one with: localvm agent codex (or claude)')
+    if action == 'agent' and exists and prepare_given:
+        raise Refusal(f'{short} already exists; run localvm agent {short} without {PREPARE_OPTIONS}, '
+                      'or name a new instance')
+    if action == 'agent' and exists and agent:
+        _, state = project.read_state(config, instance)
+        if agent != state['agent']:
+            raise Refusal(f'{short} uses {state["agent"]}; its agent is fixed at creation; '
+                          f'run localvm agent {short}, or create another instance with: '
+                          f'localvm agent {project.short(config, next_name(config, root))} {agent}')
+    if action == 'agent' and not exists and not agent:
+        raise Refusal(f'{short} has no state yet; prepare it with: localvm agent {short} codex (or claude)')
+    return instance, short, 'new' if not exists else 'existing'
+
+
+def prepare(config, directory, instance, agent, revision, port, committed_only):
+    if agent not in config['agents']:
+        raise Refusal(f'agent {agent} is not in "agents" of {config["config"]}')
+    if directory.exists():
+        raise Refusal('this name already has a state, even if removed; choose a new name')
+    with port_lock():
+        port = choose_port(config, directory, port)
+        prepare_state(config, directory, instance, agent, revision, port, committed_only)
+
+
+def prepare_state(config, directory, instance, agent, revision, port, committed_only):
+    repo = Path(config['repo'])
+    directory.mkdir(mode=0o700)
+    try:
+        state = {'schema': 1, 'name': instance, 'mode': config['mode'], 'agent': agent, 'port': port,
+                 'guest_port': config['ports']['guest'], 'project_binding': config['binding'],
+                 'repo': config['repo'], 'adapter': config.get('adapter'), 'resources': config['resources'],
+                 'network': config['network'], 'phase': 'prepared', 'owner': str(uuid.uuid4())}
+        for key in ('network_mode', 'network_udp'):
+            if key in config:
+                state[key] = config[key]
+        if config['mode'] == 'snapshot':
+            manifest = archive(repo, revision, directory / 'source.tar', allow_dirty=committed_only)
+            state.update(workdir=dev.SNAPSHOT_WORK, **manifest)
+            detail = (f"{manifest['source_commit'][:12]} ({len(manifest['files'])} files, "
+                      f"{len(manifest['excluded'])} excluded); uncommitted files never imported")
+        else:
+            base, branch = clone.start_point(repo, revision, committed_only)
+            state.update(workdir=config['repo'], base=base, source_commit=base, branch=branch,
+                         committed_only=committed_only)
+            detail = f'{branch} at {base[:12]}; the agent will also read untracked and ignored files'
+        dev.save(directory, state)
+    except BaseException:
+        shutil.rmtree(directory)  # Only this newly-created private directory.
+        raise
+    print(f'prepared {project.short(config, instance)} ({config["mode"]}, port {port}): {detail}')
+
+
+def seed(directory, state):
+    """Give the new VM its starting point: the archive (snapshot) or a verified clone (clone)."""
+    if state['phase'] != 'created':
+        raise Refusal('only an incomplete initial bootstrap may be seeded')
+    if state['mode'] == 'clone':
+        state['initial'] = clone.verify_start(Path(state['repo']), state)
+        dev.save(directory, state)
+        return
+    source = directory / 'source.tar'
+    project.no_links(source)
+    if hashlib.sha256(source.read_bytes()).hexdigest() != state['sha256']:
+        raise Refusal('prepared archive changed; no transfer')
+    instance = state['name']
+    dev.sbx('cp', str(source), instance + ':/tmp/sandbox-source.tar')
+    dev.sbx('cp', str(dev.GUEST / 'bootstrap.py'), instance + ':/tmp/sandbox-bootstrap.py')
+    state['base'] = dev.guest(state, 'python3', '/tmp/sandbox-bootstrap.py', dev.SNAPSHOT_WORK,
+                              '/tmp/sandbox-source.tar', state['sha256']).decode().splitlines()[-1]
+    dev.save(directory, state)
+
+
+def engine_line(raw: bytes) -> str:
+    """One human line from the guest's engine check; its fields come from the VM and are escaped."""
+    facts = json.loads(raw)
+    if not isinstance(facts, dict) or not facts.get('internal_engine'):
+        raise Refusal('unrecognized guest engine report')
+    engine = dev.terminal_text(f'{facts.get("name")} ({str(facts["internal_engine"])[:12]})')
+    if facts.get('host_engine_different') is True:
+        return f'VM Docker engine {engine}: its own, not the host engine'
+    return f'VM Docker engine {engine}: its own; host Docker not readable here, so not compared'
+
+
+def vm_exists(state) -> bool:
+    """False when there is no VM to delete: never created, or gone from sbx. 'creating' is unknown,
+    so it counts as existing and keeps its manual recovery."""
+    if state['phase'] == 'prepared' and not state.get('id'):
+        return False
+    return state['phase'] == 'creating' or state['name'] in dev.names()
+
+
+def confirm_delete(full, short, confirmation):
+    """--confirm with the short or full name, or the short name typed on a terminal."""
+    if confirmation in (full, short):
+        return
+    if confirmation or prompt.ask(f'type {short} to delete it: ') != short:
+        raise Refusal('not deleted')
+
+
+def delete_guard(config, directory, state, confirmation):
+    """Check the current work; only nonempty work needs a matching saved review."""
+    short = project.short(config, state['name'])
+    if not vm_exists(state):
+        # Nothing in sbx to lose; the state only stops counting as active.
+        print(f'{short} has no VM ({state["phase"]}); only its state is marked removed')
+        confirm_delete(state['name'], short, confirmation)
+        return
+    quiet(config, directory, state)
+    reviewed = state.get('review')
+    if state['mode'] == 'snapshot':
+        current = dev.diff(state)
+        if current and not reviewed:
+            raise Refusal(f'the VM has unreviewed file changes; run localvm review {short}, then destroy')
+        if current and current != review.reviewed_patch(directory, state):
+            raise Refusal(f'the VM changed since the last review; run localvm review {short} again '
+                          '(runtime data is never exported)')
+    else:
+        repo = Path(state['repo'])
+        clone.fetch(repo, state['name'])
+        current = clone.new_work(repo, state)
+        if clone.vm_head(state) not in clone.branches(repo, state['name']).values():
+            raise Refusal('the VM HEAD is not a fetched branch tip (detached?); its commits would be lost')
+        if not clone.vm_clean(state):
+            raise Refusal('the VM has uncommitted changes, lost on destroy; ask the agent to commit them and '
+                          f'run localvm review {short} again, or discard them in localvm shell {short}')
+        if current and (not reviewed or current != reviewed['branches']):
+            raise Refusal(f'the VM has commits you have not reviewed; run localvm review {short} again')
+    if not current:
+        print(f'{short}: no code changes; review not required.')
+    elif not review.applied(state):
+        kept = (f'the reviewed patch stays in {directory / reviewed["patch"]}' if state['mode'] == 'snapshot'
+                else f'its commits stay in refs/sandboxes/{state["name"]}/')
+        print(f'note: the last review was not applied; {kept}')
+    confirm_delete(state['name'], short, confirmation)
+
+
+def status_lines(config, state, info) -> list[str]:
+    short = project.short(config, state['name'])
+    phase = state['phase']
+    start = (f'{state["mode"]}, imported commit {state["source_commit"][:12]}' if state['mode'] == 'snapshot'
+             else f'clone, branch {state["branch"]} at {state["base"][:12]}')
+    sessions = info.get('sessions')
+    vm_line = info.get('state') or '-'
+    if isinstance(sessions, int):
+        vm_line += f', {sessions} open session{"s" * (sessions != 1)}'
+    reviewed = state.get('review')
+    if not reviewed:
+        review_line = 'none'
+    elif not review.has_work(state):
+        review_line = 'nothing to apply'
+    elif review.applied(state):
+        review_line = f'applied as branch {state["applied"]["branch"]}'
+    else:
+        review_line = 'not applied'
+    if phase == 'removed':
+        hint = f'localvm agent {state["agent"]} (a new instance)'
+    elif vm_line.startswith('absent'):
+        hint = f'localvm destroy {short} (the VM is gone; this marks it removed)'
+    elif phase == 'prepared':
+        hint = f'localvm agent {short}'
+    elif phase in ('creating', 'created'):
+        hint = (f'localvm create {short}' if phase == 'created'
+                else 'README "Recovering an interrupted creation"')
+    elif review_line == 'not applied':
+        hint = f'localvm apply {short}'
+    elif review_line.startswith('applied'):
+        hint = f'git merge {state["applied"]["branch"]}, then localvm destroy {short}'
+    else:
+        hint = f'localvm agent {short} (agent session), then localvm review {short}'
+    return [f'{short} ({state["name"]}): {phase}',
+            f'  mode     {start}',
+            f'  agent    {state["agent"]}',
+            f'  network  {state.get("network_mode", "restricted")}'
+            f'{" (TCP + UDP)" if state.get("network_udp") else " (TCP)"}',
+            f'  port     http://127.0.0.1:{state["port"]}/ -> guest {state["guest_port"]}',
+            f'  VM       {vm_line}',
+            f'  review   {review_line}',
+            f'next: {hint}']
+
+
+def status(config, directory, state, as_json):
+    if state['phase'] == 'removed':
+        info = {'state': 'removed'}
+    elif state.get('id'):
+        try:
+            info = dev.owned(directory, state)
+        except Refusal:
+            info = {'state': 'absent or foreign; see localvm list'}
+    else:
+        info = {'state': 'ownership not recorded' if state['phase'] == 'creating' else 'not created'}
+    if as_json:
+        print(json.dumps({'name': state['name'], 'mode': state['mode'], 'agent': state['agent'],
+                          'network_mode': state.get('network_mode', 'restricted'),
+                          'network_udp': state.get('network_udp', False),
+                          'phase': state['phase'], 'port': state['port'], 'source_commit': state['source_commit'],
+                          'project_binding': state['project_binding'], 'id': state.get('id'),
+                          'state': info.get('state'), 'sessions': info.get('sessions')}, indent=2))
+        return
+    print('\n'.join(status_lines(config, state, info)))
+
+
+def list_instances(config, root):
+    states = list(project.saved_states(root))
+    if not states:
+        print('no instances; start one with: localvm agent codex (or claude)')
+        return
+    # Only live instances need sbx: a project with nothing but removed ones lists without it.
+    vms = dev.listing() if any(s.get('phase') != 'removed' for _, s in states) else {}
+    rows = [('NAME', 'PHASE', 'MODE', 'AGENT', 'PORT', 'VM')]
+    for _, state in states:
+        entry = vms.get(state.get('name'))
+        if state.get('phase') == 'removed':
+            status_text = '-'
+        elif not entry:
+            status_text = 'absent'
+        elif entry.get('id') != state.get('id'):
+            status_text = 'foreign'
+        else:
+            status_text = str(entry.get('status'))
+        if state.get('project_binding') != config['binding']:
+            status_text += ' (older configuration)'
+        name = project.short(config, str(state.get('name', '?')))
+        rows.append((name, *(str(state.get(k, '?')) for k in ('phase', 'mode', 'agent', 'port')), status_text))
+    widths = [max(len(row[i]) for row in rows) for i in range(5)]
+    for row in rows:
+        print('  '.join(cell.ljust(width) for cell, width in zip(row, widths)) + '  ' + row[5])
+
+
+def print_names(config_arg):
+    """Short names of the active instances, for completion: state files only, and silent on any error."""
+    try:
+        config = project.load(Path(config_arg) if config_arg else project.discover(Path.cwd()))
+        names = active(Path(config['state_root']))
+    except (Refusal, OSError, ValueError, KeyError):
+        return
+    for name in names:
+        if isinstance(name, str):
+            print(project.short(config, name))
+
+
+def check_platform():
+    system = platform.system()
+    return system == 'Linux', system if system == 'Linux' else f'{system}; localvm supports Linux only'
+
+
+def check_kvm():
+    kvm = os.access('/dev/kvm', os.R_OK | os.W_OK)
+    return kvm, '/dev/kvm read-write' if kvm else dev.KVM_FIX
+
+
+def check_disk():
+    free = dev.disk_free()
+    return free >= dev.DISK_MIN, (f'{free / 1024**3:.0f} GiB free in {Path.home()}'
+                                  + ('' if free >= dev.DISK_MIN else '; free at least 12 GiB'))
+
+
+def check_environment():
+    bad = sorted(k for k in os.environ if k.startswith(('DOCKER_', 'COMPOSE_', 'SANDBOXES_')) and os.environ[k])
+    return not bad, 'no Docker or sbx selector' if not bad else f'unset {" ".join(bad)}; it could select another engine'
+
+
+def check_settings():
+    fixes = dev.settings_fixes()
+    return not fixes, 'run ' + '; '.join(fixes) if fixes else 'host integrations and telemetry off'
+
+
+def check_policy():
+    dev.policy_check({})
+    return True, 'global deny-all, no global allow rule'
+
+
+def check_providers(found: set):
+    found.update(dev.global_oauth())
+    return True, ', '.join(sorted(found)) + ' OAuth' if found else 'none yet'
+
+
+def doctor(config_arg) -> bool:
+    """One read-only line per first-run requirement, with the command that fixes it.
+
+    Only localvm's own messages are printed: never sbx output, secret values or URLs.
+    """
+    failures = 0
+
+    def check(label, probe):
+        nonlocal failures
+        try:
+            ok, text = probe()
+        except (Refusal, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
+            ok, text = False, str(exc)
+        failures += not ok
+        print(('ok    ' if ok else 'FAIL  ') + dev.terminal_text(f'{label}: {text}'))
+        return ok
+
+    check('Linux', check_platform)
+    check('KVM', check_kvm)
+    check('disk', check_disk)
+    check('environment', check_environment)
+    oauth = set()
+    sbx_ok = check('sbx', lambda: (True, dev.sbx_version()))
+    if sbx_ok:
+        check('sbx sign-in', lambda: (True, 'signed in') if dev.signed_in() else (False, 'run sbx login'))
+        check('sbx settings', check_settings)
+        check('network policy', check_policy)
+        sbx_ok = check('provider secrets', lambda: check_providers(oauth))
+    config = None
+
+    def load():
+        nonlocal config
+        config = project.load(Path(config_arg) if config_arg else project.discover(Path.cwd()))
+        return True, f'{config["config"]} ({config["mode"]} mode{"" if config.get("adapter") else ", no adapter"})'
+
+    if not check('configuration', load):
+        return False
+    # Snapshot apply commits as the operator; clone apply only moves a branch.
+    if config['mode'] == 'snapshot':
+        check('Git identity', lambda: (True, operator_identity(Path(config['repo']))['GIT_COMMITTER_NAME']))
+    if sbx_ok:
+        if config.get('network_udp'):
+            check('UDP feature', lambda: (dev.udp_check(config) is None, 'experimental UDP enabled'))
+        for agent in sorted(config['agents']):
+            service = dev.SERVICE[agent]
+            check(f'{agent} sign-in', lambda: (service in oauth, f'{service} OAuth stored in sbx' if service in oauth
+                                               else f'run sbx secret set {service} --oauth, or remove {agent} '
+                                                    'from "agents"'))
+    return failures == 0
+
+
+def print_init(path):
+    config = project.load(path)
+    print(f'wrote {path}\n'
+          f'  repo {config["repo"]}, namespace {config["namespace"]}, mode {config["mode"]}\n'
+          'It is minimal. Edit it for your project when you need to:\n'
+          '  ports.guest     the port your service listens on inside the VM (8080)\n'
+          f'  ports.min/max   host loopback ports, {config["ports"]["min"]}–{config["ports"]["max"]}: '
+          'a range no other project uses\n'
+          '  network         exact host:port destinations your build and tests need (none yet)\n'
+          '  adapter         optional build, test, serve and health argv, run inside the VM\n'
+          'next: localvm doctor, then localvm agent codex (or claude)')
+
+
+PROJECT_OPERATIONS = {'context', 'config', 'init-guard', 'init-settings', 'transport-global', 'list', 'resolve',
+                      'copy-name'}
+
+
+def project_operation(config, root, operation, args):
+    if operation == 'context':
+        emit(config['config'], root, config['resources']['cpus'], config['resources']['memory'],
+             config['ports']['guest'], config['mode'], config['repo'])
+    elif operation == 'resolve':
+        action, value, agent, prepare_given = args
+        emit(*resolve(config, root, action, value, agent, prepare_given == 'true'))
+    elif operation == 'copy-name':
+        emit(copying.selector(*args))
+    elif operation == 'config':
+        adapter = 'build, test, serve, health' if config.get('adapter') else 'none (build|test|serve|health refused)'
+        print(f'config:    {config["config"]}\nrepo:      {config["repo"]}\nmode:      {config["mode"]}\n'
+              f'namespace: {config["namespace"]}\nstate:     {root}\nbinding:   {config["binding"]}\n'
+              f'adapter:   {adapter}\n'
+              f'network:   {config.get("network_mode", "restricted")}'
+              f'{" (TCP + UDP)" if config.get("network_udp") else " (TCP)"}\n'
+              f'controls:  {", ".join(review.extra_controls(config)) or "built-in list only"}')
+    elif operation == 'init-guard':
+        init_guard()
+    elif operation == 'init-settings':
+        for key, value in dev.SETTINGS.items():
+            dev.sbx('settings', 'set', key, value, capture=False)
+    elif operation == 'transport-global':
+        if args not in (['policy', 'init', 'deny-all'], ['daemon', 'restart']):
+            raise Refusal('unsupported global lifecycle operation')
+        if dev.names():
+            raise Refusal('global setup refused while VM instances exist')
+        dev.sbx(*args, capture=False, timeout=180)
+    else:
+        list_instances(config, root)
+
+
+def review_operation(config, directory, state, pager):
+    quiet(config, directory, state)
+    extra = review.extra_controls(config)
+    document = (review.review_snapshot(directory, state, extra) if state['mode'] == 'snapshot'
+                else review.review_clone(state, extra))
+    dev.save(directory, state)
+    review.show(document, pager=pager)
+    short = project.short(config, state['name'])
+    if not review.has_work(state):
+        if state['review'].get('uncommitted'):
+            print(f'next: localvm agent {short} to commit or discard pending changes, then localvm review {short}')
+        else:
+            print(f'next: localvm destroy {short}')
+    elif prompt.interactive() and prompt.ask('apply now? [y/N] ').lower() in ('y', 'yes'):
+        apply_operation(config, directory, state, False, '', False)
+    else:
+        print(f'next: localvm apply {short}')
+
+
+def apply_operation(config, directory, state, allow_controls, ref, replace):
+    if not state.get('review'):
+        raise Refusal(f'nothing reviewed; run localvm review {project.short(config, state["name"])} first')
+    # Clone mode names the VM branch, which the agent chose.
+    print(dev.terminal_text(review.apply(directory, state, allow_controls, ref, replace,
+                                         review.extra_controls(config))))
+    branch = f'localvm/{state["name"]}'
+    # What review.applied() compares: the reviewed patch digest (snapshot) or the VM commit (clone).
+    commit = (state['review']['sha256'] if state['mode'] == 'snapshot'
+              else git(Path(state['repo']), 'rev-parse', '--verify', f'refs/heads/{branch}').decode().strip())
+    state['applied'] = {'branch': branch, 'commit': commit}
+    dev.save(directory, state)
+    print(f'next: git merge {branch}, then localvm destroy {project.short(config, state["name"])}')
+
+
+def instance_operation(config, directory, state, operation, args):
+    instance = state['name']
+    if operation == 'fields':
+        emit(state['agent'], state['phase'], state['port'], state.get('id', ''), config['agents'][state['agent']])
+    elif operation == 'create-guard':
+        facts = dev.create_guard(directory, state)
+        if not state.get('id'):
+            if state['mode'] == 'clone':
+                clone.check_start(Path(state['repo']), state)
+            state['host_engine'] = facts['host_engine']
+            dev.save(directory, state)
+    elif operation == 'transport':
+        transport_arguments(config, state, args)
+        if args[0] == 'create':
+            if state.get('id') or instance in dev.names() or state['phase'] != 'prepared':
+                raise Refusal('name already owned or foreign; no creation/adoption')
+            state['phase'] = 'creating'
+            dev.save(directory, state)  # Persist intent before the external side effect.
+        else:
+            info = dev.owned(directory, state)
+            if args[0] in ('stop', 'rm') and info.get('sessions') != 0:
+                raise Refusal('close active sessions before stopping/deleting')
+        try:
+            if args[0] == 'rm':
+                # sbx rm warns about unfetched clone commits; localvm checked them before this step.
+                dev.sbx(*args, timeout=900)
+                print(f'removed the VM {instance}')
+            else:
+                dev.sbx(*args, capture=False, timeout=900)
+        except dev.CommandFailed as exc:
+            if args[0] == 'create':
+                release_failed_create(config, directory, state)
+            if args[0] == 'rm':
+                short = project.short(config, instance)
+                raise dev.CommandFailed(f'{exc}; to see why, run sbx rm {instance} in your terminal; if it is '
+                                        f'gone then, localvm destroy {short} marks it removed') from None
+            raise
+    elif operation == 'record-created':
+        if state.get('id') or state['phase'] != 'creating':
+            raise Refusal('unexpected create transition')
+        info = json.loads(dev.sbx('inspect', instance, '--json'))
+        state.update(id=dev.identifier(info), phase='created', image_digest=info.get('image_digest'),
+                     kits=info.get('kits'))
+        dev.save(directory, state)
+    elif operation == 'network':
+        dev.owned(directory, state)
+        dev.policy_check(state)
+        dev.sync_network(state)
+    elif operation == 'envelope':
+        if state['phase'] == 'prepared':
+            raise Refusal(f'{project.short(config, instance)} has no VM yet; run localvm create '
+                          f'{project.short(config, instance)}')
+        dev.settings_check()
+        dev.envelope(directory, state)
+    elif operation == 'seed':
+        seed(directory, state)
+    elif operation == 'ready':
+        if state['phase'] != 'created' or not state.get('base'):
+            raise Refusal('incomplete bootstrap')
+        state['phase'] = 'ready'
+        dev.save(directory, state)
+    elif operation == 'auth':
+        dev.require_agent_auth(state)
+    elif operation == 'engine-check':
+        # Internal: at create (one line) and before an agent session (silent). Without an
+        # adapter localvm runs no Docker command in the VM, so there is nothing to check.
+        if state['phase'] not in ('created', 'ready') or args not in (['report'], ['quiet']):
+            raise Refusal('engine check needs a created VM')
+        if config.get('adapter'):
+            dev.credentials_check(state)
+            line = engine_line(dev.development(state, 'engine', capture=True))
+            if args == ['report']:
+                print(line)
+    elif operation == 'development':
+        if state['phase'] != 'ready':
+            raise Refusal(f'development needs a completed bootstrap; run localvm create '
+                          f'{project.short(config, instance)}')
+        if len(args) != 1 or args[0] not in ('engine', 'build', 'test', 'serve', 'health'):
+            raise Refusal('unknown development action')
+        if not config.get('adapter'):
+            raise Refusal(f'no adapter in {config["config"]}; see README')
+        dev.credentials_check(state)
+        if args[0] == 'engine':
+            print(engine_line(dev.development(state, 'engine', capture=True)))
+        else:
+            dev.development(state, args[0])
+    elif operation == 'copy':
+        if state['phase'] != 'ready':
+            raise Refusal('copy needs a ready instance; run localvm create first')
+        copying.transfer(config, directory, state, *args)
+    elif operation == 'interactive':
+        if state['phase'] != 'ready':
+            raise Refusal('incomplete bootstrap')
+        dev.require_agent_auth(state)
+        dev.envelope(directory, state)
+        # bin/localvm refused already, before preparing anything, without a terminal.
+        with agent_context.session(directory, state) as context:
+            dev.sbx('run', '--name', instance, '--', *context, *args,
+                    capture=False, timeout=None, interactive=True)
+    elif operation == 'shell':
+        if state['phase'] != 'ready':
+            raise Refusal(f'shell needs a completed bootstrap; run localvm create {project.short(config, instance)}')
+        dev.shell(state)
+    elif operation == 'quiet':
+        quiet(config, directory, state)
+    elif operation == 'idle':
+        idle(directory, state)
+    elif operation == 'status':
+        status(config, directory, state, args == ['--json'])
+    elif operation == 'smoke':
+        prompt_text = 'Respond exactly SANDBOX_AGENT_OK. Do not use any tool or modify files.'
+        command = (['claude', '--dangerously-skip-permissions', '--print', '--max-turns', '1', prompt_text]
+                   if state['agent'] == 'claude' else
+                   ['codex', 'exec', '--dangerously-bypass-approvals-and-sandbox', '--ephemeral', prompt_text])
+        if dev.guest(state, *command, timeout=180).strip() != b'SANDBOX_AGENT_OK':
+            raise Refusal('agent smoke marker absent; no host fallback')
+        print(state['agent'] + ': SANDBOX_AGENT_OK')
+    elif operation == 'review':
+        review_operation(config, directory, state, pager=args != ['--no-pager'])
+    elif operation == 'apply':
+        allow_controls, ref, replace = args
+        apply_operation(config, directory, state, allow_controls == 'true', ref, replace == 'true')
+    elif operation == 'delete-guard':
+        delete_guard(config, directory, state, *args)
+    elif operation == 'vm-exists':
+        emit('yes' if vm_exists(state) else 'no')
+    elif operation == 'removed':
+        state['phase'] = 'removed'
+        dev.save(directory, state)
+        try:
+            for line in review.tidy(state):
+                print(dev.terminal_text(line))
+        except Refusal as exc:  # The instance is gone either way; the refs only wait for a manual cleanup.
+            print(f'note: refs of this instance not tidied ({exc}); see git for-each-ref refs/sandboxes/')
+    else:
+        raise Refusal('unknown internal guard operation')
+
+
+def main(argv=None):
+    config_arg, instance, operation, *args = sys.argv[1:] if argv is None else argv
+    # Both read only and report problems themselves, so they run before any other check.
+    if operation == 'names':
+        print_names(config_arg)
+        return
+    if operation == 'doctor':
+        if not doctor(config_arg):
+            raise SystemExit(1)
+        return
+    dev.selectors()
+    if operation == 'init':
+        print_init(project.init(Path.cwd(), *args))
+        return
+    config = project.load(Path(config_arg) if config_arg else project.discover(Path.cwd()))
+    root = Path(config['state_root'])
+    project.private(root)
+    # Never let the source repository select sbx/Docker local configuration.
+    dev.CONTROL_CWD = root
+    if instance != '-':
+        project.name(config, instance)
+        # Bash opens this lock file; it must not be a planted link.
+        project.no_links(root / ('.' + instance + '.lock'))
+    if operation in PROJECT_OPERATIONS:
+        project_operation(config, root, operation, args)
+        return
+    if instance == '-':
+        raise Refusal('instance name required')
+    directory = root / instance
+    project.no_links(directory)
+    if operation == 'prepare':
+        agent, revision, port, committed_only = args
+        prepare(config, directory, instance, agent, revision, port, committed_only == 'true')
+        return
+    directory, state = project.read_state(config, instance)
+    instance_operation(config, directory, state, operation, args)
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    try:
+        main()
+    except (Refusal, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
+        print('refused: ' + dev.terminal_text(str(exc)), file=sys.stderr)
+        raise SystemExit(2)
