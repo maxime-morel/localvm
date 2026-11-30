@@ -35,7 +35,8 @@ localvm destroy                           # type t1 to confirm
 ```
 
 The reasoning, the tests and what went wrong along the way are in the
-[write-up (in French)](https://mmb.sh/posts/docker-sandboxes-agents-ia-microvm/).
+[write-up](https://mmb.sh/en/posts/docker-sandboxes-ai-agents-microvm/)
+([also in French](https://mmb.sh/posts/docker-sandboxes-agents-ia-microvm/)).
 
 ## Contents
 
