@@ -58,17 +58,17 @@ The reasoning, the tests and what went wrong along the way are in the
 
 ## How it works
 
-```
- host (trusted)                                    microVM (untrusted)
- ──────────────                                    ───────────────────
- snapshot: git archive (one commit) ─► tar ──────► /home/agent/workspace (own Git, 1 commit)
-           review ◄── patch ◄───────────────────── diff against the imported commit
- clone:    repository ──read-only mount──────────► /run/sandbox/source ─► private clone, same path
-           review ◄── git fetch sandbox-<name> ◄── the agent's commits
- apply ──► branch localvm/<name> (you merge it)
- localvm ── sbx exec / cp / run ─────────────────► agent + its own Docker Engine
- 127.0.0.1:<port> ◄──────────── published guest port
-```
+<p align="center">
+  <img src="docs/how-it-works.svg" width="720"
+       alt="Snapshot mode sends one commit into the microVM and gets a patch back; clone mode mounts the repository read-only and fetches the agent's commits. Both go through localvm review, then localvm apply creates the branch localvm/&lt;name&gt;, which you merge yourself.">
+</p>
+
+In snapshot mode, `git archive` copies one commit to `/home/agent/workspace`, where the VM starts
+its own Git history, and the patch is the diff against that commit. In clone mode, sbx mounts the
+repository read-only at `/run/sandbox/source`; the agent commits in a private clone at the same path
+as on the host, and localvm fetches the remote `sandbox-<name>`. localvm drives the VM with
+`sbx exec`, `sbx cp` and `sbx run`, and the service's single port is published on
+`127.0.0.1:<port>`.
 
 ## Two modes
 

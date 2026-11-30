@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 440" role="img" aria-labelledby="lv-title lv-desc">
+  <title id="lv-title">How localvm moves code between your workstation and the microVM</title>
+  <desc id="lv-desc">On the left, your workstation. Your Git repository sends the microVM either one commit (snapshot mode) or a read-only mount (clone mode). In the VM, the agent works on its own copy with its own Docker Engine, behind a network proxy that denies everything except the project's destinations and the agent kit's. The work comes back as a patch, or as commits fetched with git fetch, goes through localvm review then localvm apply, which creates the branch localvm/name, and you merge it yourself with git merge.</desc>
+  <defs>
+    <style>
+      .lv-bg { fill: #ffffff; }
+      .lv-t { fill: #1f2328; font: 600 13px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
+      .lv-s { fill: #59636e; font: 11.5px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
+      .lv-h { fill: #1f2328; font: 700 13px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
+      .lv-box { fill: #ffffff; stroke: #818b98; stroke-width: 1.2; }
+      .lv-gate { fill: #ffffff; stroke: #1a7f37; stroke-width: 2; }
+      .lv-vm { fill: #f6f8fa; stroke: #bc4c00; stroke-width: 1.6; stroke-dasharray: 7 5; }
+      .lv-a { fill: none; stroke: #1f2328; stroke-width: 1.4; marker-end: url(#lv-arrow); }
+      .lv-d { stroke-dasharray: 5 4; }
+      .lv-head { fill: #1f2328; }
+      @media (prefers-color-scheme: dark) {
+        .lv-bg { fill: #0d1117; }
+        .lv-t, .lv-h { fill: #f0f6fc; }
+        .lv-s { fill: #9198a1; }
+        .lv-box, .lv-gate { fill: #151b23; }
+        .lv-box { stroke: #656c76; }
+        .lv-gate { stroke: #3fb950; }
+        .lv-vm { fill: #010409; stroke: #f0883e; }
+        .lv-a { stroke: #f0f6fc; }
+        .lv-head { fill: #f0f6fc; }
+      }
+    </style>
+    <marker id="lv-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path class="lv-head" d="M0,0 L10,5 L0,10 z"/>
+    </marker>
+  </defs>
+
+  <rect class="lv-bg" width="720" height="440" rx="10"/>
+
+  <text class="lv-h" x="140" y="24" text-anchor="middle">Your workstation (trusted)</text>
+  <text class="lv-h" x="575" y="24" text-anchor="middle">microVM (untrusted)</text>
+
+  <!-- Host side -->
+  <rect class="lv-box" x="40" y="50" width="200" height="64" rx="8"/>
+  <text class="lv-t" x="140" y="77" text-anchor="middle">Your Git repository</text>
+  <text class="lv-s" x="140" y="97" text-anchor="middle">current branch untouched</text>
+
+  <rect class="lv-gate" x="40" y="196" width="200" height="64" rx="8"/>
+  <text class="lv-t" x="140" y="223" text-anchor="middle">localvm review</text>
+  <text class="lv-s" x="140" y="243" text-anchor="middle">diff + control files</text>
+
+  <rect class="lv-gate" x="40" y="290" width="200" height="58" rx="8"/>
+  <text class="lv-t" x="140" y="314" text-anchor="middle">localvm apply</text>
+  <text class="lv-s" x="140" y="333" text-anchor="middle">creates branch localvm/&lt;name&gt;</text>
+
+  <rect class="lv-box" x="40" y="378" width="200" height="52" rx="8"/>
+  <text class="lv-t" x="140" y="400" text-anchor="middle">git merge</text>
+  <text class="lv-s" x="140" y="419" text-anchor="middle">by you, after review</text>
+
+  <path class="lv-a" d="M140,260 V287"/>
+  <path class="lv-a" d="M140,348 V375"/>
+  <path class="lv-a" d="M40,404 H20 V82 H37"/>
+
+  <!-- MicroVM -->
+  <rect class="lv-vm" x="440" y="36" width="270" height="318" rx="14"/>
+
+  <rect class="lv-box" x="456" y="50" width="112" height="210" rx="8"/>
+  <text class="lv-t" x="512" y="132" text-anchor="middle">Working</text>
+  <text class="lv-t" x="512" y="150" text-anchor="middle">copy</text>
+  <text class="lv-s" x="512" y="174" text-anchor="middle">fresh Git</text>
+  <text class="lv-s" x="512" y="190" text-anchor="middle">or private clone</text>
+
+  <rect class="lv-box" x="582" y="50" width="114" height="96" rx="8"/>
+  <text class="lv-t" x="639" y="80" text-anchor="middle">Agent</text>
+  <text class="lv-s" x="639" y="100" text-anchor="middle">Claude Code</text>
+  <text class="lv-s" x="639" y="116" text-anchor="middle">or Codex,</text>
+  <text class="lv-s" x="639" y="132" text-anchor="middle">no prompts</text>
+
+  <rect class="lv-box" x="582" y="164" width="114" height="96" rx="8"/>
+  <text class="lv-t" x="639" y="198" text-anchor="middle">Docker</text>
+  <text class="lv-s" x="639" y="218" text-anchor="middle">the VM's own</text>
+  <text class="lv-s" x="639" y="234" text-anchor="middle">build and tests</text>
+
+  <rect class="lv-box" x="456" y="276" width="240" height="62" rx="8"/>
+  <text class="lv-t" x="576" y="301" text-anchor="middle">Network proxy</text>
+  <text class="lv-s" x="576" y="321" text-anchor="middle">restricted: project list + kit rules</text>
+
+  <path class="lv-a" d="M576,338 V384"/>
+  <text class="lv-s" x="576" y="402" text-anchor="middle">model provider,</text>
+  <text class="lv-s" x="576" y="418" text-anchor="middle">listed registries</text>
+
+  <!-- In and out -->
+  <text class="lv-s" x="348" y="63" text-anchor="middle">snapshot: one commit</text>
+  <path class="lv-a" d="M240,70 H453"/>
+  <text class="lv-s" x="348" y="91" text-anchor="middle">clone: read-only mount</text>
+  <path class="lv-a lv-d" d="M240,98 H453"/>
+
+  <text class="lv-s" x="348" y="207" text-anchor="middle">snapshot: a patch</text>
+  <path class="lv-a" d="M456,214 H243"/>
+  <text class="lv-s" x="348" y="235" text-anchor="middle">clone: git fetch of commits</text>
+  <path class="lv-a lv-d" d="M456,242 H243"/>
+</svg>
