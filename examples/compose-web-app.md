@@ -24,13 +24,16 @@ and packages come from, and an adapter:
 
 ```json
 "ports": {"guest": 9010, "min": 18400, "max": 18499},
-"network": [
-  "registry-1.docker.io:443",
-  "auth.docker.io:443",
-  "production.cloudflare.docker.com:443",
-  "pypi.org:443",
-  "files.pythonhosted.org:443"
-],
+"network": {
+  "mode": "restricted",
+  "allow": [
+    "registry-1.docker.io:443",
+    "auth.docker.io:443",
+    "production.cloudflare.docker.com:443",
+    "pypi.org:443",
+    "files.pythonhosted.org:443"
+  ]
+},
 "adapter": {
   "kind": "commands",
   "build": ["docker", "compose", "build"],
@@ -127,11 +130,10 @@ calls URLs its users type). The [network profiles](../docs/network.md) describe 
 profile and its trade-off: every destination, for the application and for the agent.
 
 The profile is fixed when an instance is created: a change applies to new instances only, and `t1`
-keeps its restricted profile. Run `localvm config edit` and set:
+keeps its restricted profile. Run `localvm config edit` and replace `network` with:
 
 ```json
-"network_mode": "open",
-"network_udp": false
+"network": {"mode": "open"}
 ```
 
 then start a second instance beside `t1`:
@@ -145,4 +147,4 @@ localvm agent t2
 ```
 
 `serve` prints its URL: ports held by other live instances are skipped, so with `t1` on 18400, `t2`
-normally gets 18401. Set `network_mode` back to `"restricted"` before you create the next instances.
+normally gets 18401. Put the restricted `network` back before you create the next instances.

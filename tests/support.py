@@ -62,7 +62,7 @@ def config_data(repo: Path, namespace: str = 'fixture', mode: str = 'snapshot') 
             'ports': {'guest': 9010, 'min': 22010, 'max': 22099},
             'resources': {'cpus': 2, 'memory': '2g'},
             'agents': {'claude': 'docker.io/sbx/claude:latest', 'codex': 'docker.io/sbx/codex:latest'},
-            'network': ['registry-1.docker.io:443'],
+            'network': {'mode': 'restricted', 'allow': ['registry-1.docker.io:443']},
             'adapter': {'kind': 'commands', **{a: ['python3', 'fixture.py', a]
                                               for a in ('build', 'test', 'serve', 'health')}}}
 

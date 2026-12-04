@@ -19,7 +19,7 @@ ENDPOINT = re.compile(r'[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?:[0-9]{1,5}')
 NAMESPACE = re.compile(r'[a-z][a-z0-9-]{0,18}[a-z0-9]')
 MODES = ('snapshot', 'clone')
 KEYS = ('version', 'mode', 'repo', 'namespace', 'ports', 'resources', 'agents', 'network')
-OPTIONAL_KEYS = ('review', 'adapter', 'network_mode', 'network_udp')
+OPTIONAL_KEYS = ('review', 'adapter')
 # A file name (no slash), or a folder from the repository root ending in '/'. No wildcard.
 CONTROL_ENTRY = re.compile(r'[^/*?\[\]{}\\!]+|(?:[^/*?\[\]{}\\!]+/)+')
 TEMPLATE = Path(__file__).resolve().parent / 'project.template.json'
@@ -77,16 +77,30 @@ def private(path: Path) -> None:
         raise Refusal(f'{path} must be private (0700) and owned by this user; run chmod 700 on it')
 
 
-def network(value):
+def network(value) -> dict:
+    """The network profile, with every key filled in: allow only for restricted, udp only for open."""
+    keys(value, ('mode',), ('allow', 'udp'))
+    if value['mode'] not in ('restricted', 'open'):
+        raise Refusal('network.mode must be "restricted" or "open"')
+    if 'allow' in value and value['mode'] != 'restricted':
+        raise Refusal('network.allow is only for mode "restricted"; open already permits every destination')
+    if 'udp' in value and value['mode'] != 'open':
+        raise Refusal('network.udp is only for mode "open"')
+    if type(value.get('udp', False)) is not bool:
+        raise Refusal('network.udp must be a boolean')
+    return {'mode': value['mode'], 'allow': allow(value.get('allow', [])), 'udp': value.get('udp', False)}
+
+
+def allow(value):
     """Exact host:port destinations only: no wildcard, CIDR, scheme or path."""
     if not isinstance(value, list) or len(value) > 64:
-        raise Refusal('network must be a list of at most 64 host:port entries')
+        raise Refusal('network.allow must be a list of at most 64 host:port entries')
     for entry in value:
         if not ENDPOINT.fullmatch(text(entry)) or '..' in entry:
-            raise Refusal(f'network entry must be an exact lowercase host:port: {entry!r}')
+            raise Refusal(f'network.allow entry must be an exact lowercase host:port: {entry!r}')
         integer(int(entry.rsplit(':', 1)[1]), 1, 65535)
     if len(set(value)) != len(value):
-        raise Refusal('duplicate network entry')
+        raise Refusal('duplicate network.allow entry')
     return value
 
 
@@ -184,13 +198,7 @@ def load(config: Path) -> dict:
     for agent, kit in agents.items():
         if not re.fullmatch(r'docker\.io/sbx/' + agent + r'(?::latest|@sha256:[0-9a-f]{64})', text(kit)):
             raise Refusal('only official named agent kits are permitted')
-    network(data['network'])
-    if data.get('network_mode', 'restricted') not in ('restricted', 'open'):
-        raise Refusal('network_mode must be "restricted" or "open"')
-    if type(data.get('network_udp', False)) is not bool:
-        raise Refusal('network_udp must be a boolean')
-    if data.get('network_udp') and data.get('network_mode') != 'open':
-        raise Refusal('network_udp requires network_mode "open"')
+    data['network'] = network(data['network'])
     if 'review' in data:
         keys(data['review'], (), ('control_paths', 'squash'))
         if not data['review']:

@@ -20,7 +20,8 @@ from tests.support import Workspace, config_data, cwd, make_repo
 INFO = {'host_mounts': [], 'runtime_mounts': [], 'mcp_mode': 'static', 'mcp_servers': [],
         'ports': ['127.0.0.1:18400->9010/tcp4'], 'effective_working_dir': dev.SNAPSHOT_WORK}
 CONFIG = {'namespace': 'demo'}
-STATE = {'name': 'demo-a', 'port': 18400, 'guest_port': 9010, 'agent': 'codex', 'network': [],
+STATE = {'name': 'demo-a', 'port': 18400, 'guest_port': 9010, 'agent': 'codex',
+         'network': {'mode': 'restricted', 'allow': [], 'udp': False},
          'mode': 'snapshot', 'workdir': dev.SNAPSHOT_WORK, 'repo': '/home/op/project'}
 
 
@@ -183,7 +184,7 @@ class LauncherTests(unittest.TestCase):
                 patch.object(dev, 'credentials_check'), \
                 patch.object(dev, 'names', return_value=['demo-foreign']), patch.object(dev, 'sbx') as sbx:
             with self.assertRaisesRegex(snapshot.Refusal, 'outside localvm'):
-                dev.create_guard(Path('/unused'), {'name': 'demo-foreign'})
+                dev.create_guard(Path('/unused'), {'name': 'demo-foreign', 'network': STATE['network']})
             sbx.assert_not_called()
 
     def test_reused_name_with_different_id_refuses_stop_or_delete(self):
@@ -282,7 +283,7 @@ class LauncherTests(unittest.TestCase):
             self.assertFalse(dev.credentials_check({'name': 'demo-a', 'agent': 'claude'}))
 
     def test_codex_requires_login_before_creation_and_never_silently_recreates(self):
-        state = {'name': 'demo-new', 'agent': 'codex'}
+        state = {'name': 'demo-new', 'agent': 'codex', 'network': STATE['network']}
         with patch.object(dev, 'requirements'), patch.object(dev, 'settings_check'), \
                 patch.object(dev, 'credentials_check', return_value=False), patch.object(dev, 'names', return_value=[]), \
                 patch.object(dev, 'sbx') as sbx:
@@ -301,7 +302,7 @@ class LauncherTests(unittest.TestCase):
 
     def test_repeated_network_setup_adds_no_duplicate_rules(self):
         network = ['registry-1.docker.io:443', 'pypi.org:443']
-        state = {'name': 'demo-a', 'agent': 'codex', 'network': network}
+        state = {'name': 'demo-a', 'agent': 'codex', 'network': {'mode': 'restricted', 'allow': network, 'udp': False}}
         policy = {'rules': [{'decision': 'allow', 'resource_type': 'network', 'resources': list(network)}]}
         with patch.object(dev, 'sbx', return_value=json.dumps(policy).encode()) as sbx:
             dev.sync_network(state)
@@ -400,7 +401,7 @@ class LauncherTests(unittest.TestCase):
                 self.assertEqual(out.getvalue(), 'started the stopped VM demo-a\n')
 
     def test_unknown_egress_or_udp_grant_refused_even_with_safe_vm_mounts(self):
-        state = {**STATE, 'network': ['registry-1.docker.io:443']}
+        state = {**STATE, 'network': {**STATE['network'], 'allow': ['registry-1.docker.io:443']}}
         info = INFO
         allowed = {'decision': 'allow', 'resource_type': 'network', 'resources': ['registry-1.docker.io:443'],
                    'actions': ['net:connect:tcp']}
@@ -672,14 +673,25 @@ class ConfigurationChangeTests(unittest.TestCase):
     def test_added_network_destinations_join_the_instance_and_removed_ones_stay(self):
         with tempfile.TemporaryDirectory() as raw:
             directory = Path(raw)
-            state = {**STATE, 'phase': 'ready', 'id': 'x', 'network': ['old.example:443', 'kept.example:443']}
-            config = {**CONFIG, 'network': ['kept.example:443', 'new.example:443']}
+            network = {'mode': 'restricted', 'allow': ['old.example:443', 'kept.example:443'], 'udp': False}
+            state = {**STATE, 'phase': 'ready', 'id': 'x', 'network': network}
+            config = {**CONFIG, 'network': {**network, 'allow': ['kept.example:443', 'new.example:443']}}
             with patch.object(dev, 'owned'), patch.object(dev, 'policy_check'), \
                     patch.object(dev, 'sync_network') as sync_network:
                 host.instance_operation(config, directory, state, 'network', [])
-            expected = ['old.example:443', 'kept.example:443', 'new.example:443']
+            expected = {**network, 'allow': ['old.example:443', 'kept.example:443', 'new.example:443']}
             self.assertEqual(sync_network.call_args.args[0]['network'], expected)
             self.assertEqual(json.loads((directory / 'state.json').read_text())['network'], expected)
+
+    def test_an_open_instance_gets_no_allow_list_from_a_restricted_configuration(self):
+        with tempfile.TemporaryDirectory() as raw:
+            directory = Path(raw)
+            network = {'mode': 'open', 'allow': [], 'udp': False}
+            state = {**STATE, 'phase': 'ready', 'id': 'x', 'network': network}
+            config = {**CONFIG, 'network': {'mode': 'restricted', 'allow': ['new.example:443'], 'udp': False}}
+            with patch.object(dev, 'owned'), patch.object(dev, 'policy_check'), patch.object(dev, 'sync_network'):
+                host.instance_operation(config, directory, state, 'network', [])
+            self.assertEqual(json.loads((directory / 'state.json').read_text())['network'], network)
 
     def test_development_commands_run_the_adapter_of_the_configuration(self):
         adapter = {'kind': 'commands', **{a: ['make', a] for a in ('build', 'test', 'serve', 'health')}}
@@ -755,9 +767,8 @@ class StatusTests(unittest.TestCase):
         sbx.assert_not_called()
         self.assertEqual(set(json.loads(out.getvalue())), {'name', 'mode', 'agent', 'phase', 'port', 'source_commit',
                                                            'id', 'state', 'sessions',
-                                                           'network_mode', 'network_udp', 'lineage',
-                                                           'handed_over_to'})
-        self.assertEqual(json.loads(out.getvalue())['network_mode'], 'restricted')
+                                                           'network', 'lineage', 'handed_over_to'})
+        self.assertEqual(json.loads(out.getvalue())['network'], STATE['network'])
 
 
 class EngineLineTests(unittest.TestCase):
