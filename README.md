@@ -49,6 +49,7 @@ The reasoning, the tests and what went wrong along the way are in the
 - [Your own project](#your-own-project)
 - [Network profiles](#network-profiles)
 - [Review and apply](#review-and-apply)
+- [Hand over to another agent](#hand-over-to-another-agent)
 - [Copy runtime data](#copy-runtime-data)
 - [What this does not protect](#what-this-does-not-protect)
 - [Recovering an interrupted creation](#recovering-an-interrupted-creation)
@@ -151,8 +152,9 @@ git clone https://github.com/maxime-morel/localvm.git ~/src/localvm
 
 The installer is optional and idempotent. It symlinks `bin/localvm` into `${BIN_DIR:-~/.local/bin}`
 and writes a completion stub that sources `localvm completion bash`. Completion covers commands,
-options and the names of the project's active instances. The command resolves the symlink and always
-runs the code of this checkout; it never loads code from the current directory or from your project.
+options, the names of the project's active instances (also after `--from`) and the values of
+`--note`. The command resolves the symlink and always runs the code of this checkout; it never loads
+code from the current directory or from your project.
 Without installing, `~/src/localvm/bin/localvm …` works the same.
 
 ## The demo, step by step
@@ -269,6 +271,8 @@ The `--agent codex` spelling is accepted too, for compatibility; combining it wi
   alternate screen. `--resume` continues the instance's last conversation (Claude `--continue`, Codex
   `resume --last`). `--model` and `--effort` choose the model and reasoning effort for this session
   only; each takes one word, passed as is, and the agent itself refuses an unknown value.
+- `handoff`: continues an instance's work in another instance, usually with the other agent. See
+  [Hand over to another agent](#hand-over-to-another-agent).
 - `serve`: launches your application inside an existing VM with the configured adapter command,
   then prints its published URL on success. Whether it rebuilds the application or leaves it running
   in the background depends on your configuration. Exit the agent before running `serve`; the VM
@@ -335,6 +339,8 @@ need the environment their project requires, such as UID and GID. The agent is t
 edit or commit does not update a running image: check for active jobs, rebuild/restart with the
 configured serve command, then verify the result. An active job should defer restart.
 
+After a [handoff](#hand-over-to-another-agent), one more line names the instance the work came from
+(`git log handoff/<source>` shows it) and, when work came back, the ref that holds the previous state.
 These instructions and helpers do not modify project `AGENTS.md`, tracked files or the review diff.
 They apply on the next session launch, including to an existing VM. The helper is removed when the
 session exits; background application containers keep running. Projects without an adapter receive
@@ -506,8 +512,10 @@ If code changed, snapshot mode requires a patch identical to the last review. In
 drops the clone on `rm`, so localvm fetches again and requires any new commits to match the review,
 a VM `HEAD` that is a fetched branch tip, and no uncommitted changes. Failure to inspect the work
 still refuses deletion. `--confirm` supplies the name confirmation; it does not bypass these checks.
-When current reviewed changes were not applied, `destroy` says where the reviewed
-work stays: the patch in the state folder (snapshot), or `refs/sandboxes/<name>/*`, which survive
+An instance whose work was [handed over](#hand-over-to-another-agent) needs no review of its own
+while its current work is exactly what was carried and the other instance reached `ready`: its
+review covers that work. When current reviewed changes were not applied, `destroy` says where the
+reviewed work stays: the patch in the state folder (snapshot), or `refs/sandboxes/<name>/*`, which survive
 `rm` (clone). sbx's own warning about clone commits on `rm` is not shown: localvm has checked them
 just before, and prints one line once the VM is removed.
 
@@ -520,6 +528,64 @@ After the VM is removed, `destroy` tidies the repository and says what it did. I
 has it checked out, and each `refs/sandboxes/<name>/*` ref whose commit a local branch contains. A
 detached `HEAD` does not count: it keeps nothing alive. Every other ref is kept and named, with the
 command to keep it as a branch. A ref that moved meanwhile is never deleted.
+
+## Hand over to another agent
+
+An instance keeps the agent it was created with: each sandbox runs one kit, with its own image,
+network rules and sign-in. To continue the same work with the other agent, for example when one runs
+out of quota, hand it over:
+
+```bash
+localvm handoff codex --from t1     # t1 (Claude) continues in a new instance with Codex
+localvm review t2                   # one review for the work of both agents
+```
+
+| Invocation | Behavior |
+|---|---|
+| `localvm handoff codex --from t1` | Create the next instance with Codex, starting from t1's current work. |
+| `localvm handoff t5 claude --from t1` | The same, with a chosen name. The source's own agent is allowed: a fresh session without its history. |
+| `localvm handoff t1 --from t2` | Bring t2's work back into t1, which keeps its agent and resumes its conversation. |
+
+**What is carried.** The new instance gets the source's import (the same archive, checked by its
+digest), the commits of the source's current branch as a Git bundle, and its uncommitted and untracked
+files as a patch. They go from VM to VM through private files on the host; your repository is not
+touched. In the target, the tag `handoff/<source>` marks the hand-over point, so its agent finds the
+earlier work in `git log`. Not carried: other branches, the stash, ignored files (dependencies,
+builds, data) and data copied in with `copy`; `handoff` lists what it leaves behind. The source is only
+read: its agent session may stay open, and the source keeps running until you stop it. Work that its
+agent is still writing is carried as it is at that moment.
+
+**The note.** The new agent starts without the source's conversation, so `handoff` asks how to start:
+
+- `none` (default): no note; you give your own instructions in the new session.
+- `generate`: the source's agent summarizes its own session (goal, state, changes, next steps, last
+  tests, pitfalls). It needs quota left, so hand over before the quota runs out. On any failure (quota,
+  sign-in, timeout), `handoff` continues without a note, and the agent's output is not shown. Claude
+  writes it from a copy of its conversation. Codex cannot copy a conversation: quit its session in the
+  source first.
+
+The note is saved in the target's state folder, never in the workspace, so it never appears in a
+review. You can read it, edit it (with `LOCALVM_EDITOR`, `VISUAL` or `EDITOR`; vi-family editors run
+without modelines), and send it as the first message, with a model and an effort for that session. A
+note over 16 KiB is not sent: paste it yourself. `--note`, `--send`, `--model` and `--effort` answer
+these questions in advance. `~/.config/localvm/handoff-prompt.md`, when it exists, replaces the
+default request.
+
+**Back to an existing instance.** `localvm handoff t1 --from t2` needs both instances to come from the
+same import, and t1's session to be closed. t1's current work, uncommitted changes included, is first
+saved in its VM as `refs/localvm/before-handoff-<n>`. If t1 changed after it handed its work over,
+`handoff` lists the changed files; nothing is merged. Then t1's agent resumes its last conversation,
+and its context says where the previous state is.
+
+**Review, apply and destroy.** The target starts from the same import as the source, so its review
+covers the work of every agent since your original commit, with every control-file warning, and names
+the instance the work came from. `apply` still makes one commit; its message lists the earlier
+instances (`Handed over from: …`) and adds a `Co-authored-by` trailer for each other agent. The source
+may then be destroyed without its own review, as long as its work is still exactly what was carried.
+`status` and `list` show the link on both sides.
+
+**Clone mode** is not supported yet. `handoff` refuses and prints the manual path: `localvm review t1`,
+`localvm apply t1`, `git switch localvm/<namespace>-t1`, then `localvm agent t2 codex`.
 
 ## Copy runtime data
 
@@ -632,6 +698,9 @@ repositories, the typed confirmations (on a pseudo-terminal and without one), `d
 guards, the installer, the help and completion, and the order of the Bash lifecycle with a recording
 fake helper. They also cover the scoped network profiles, UDP opt-in, copy round trips through the
 staged guest script, archive traversal/link attacks, size limits and protection of tracked host files.
+For `handoff`, the guest script runs on real Git repositories (commits, uncommitted and untracked
+files, deletions, the saved previous state) and the host flow runs against local folders standing in
+for the VMs: the note, the review of both agents' work, the lineage in `apply`, and `destroy`.
 They need neither sbx, KVM, Docker nor the network. The shell scripts are checked with ShellCheck:
 
 ```bash
