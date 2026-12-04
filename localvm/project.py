@@ -18,6 +18,8 @@ from localvm.snapshot import Refusal, git
 ENDPOINT = re.compile(r'[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?:[0-9]{1,5}')
 NAMESPACE = re.compile(r'[a-z][a-z0-9-]{0,18}[a-z0-9]')
 MODES = ('snapshot', 'clone')
+ACTIONS = ('build', 'test', 'serve', 'health')
+URL = re.compile(r'[a-z][a-z0-9+.-]*://\{host\}')
 KEYS = ('version', 'mode', 'repo', 'namespace', 'ports', 'resources', 'agents', 'network')
 OPTIONAL_KEYS = ('review', 'adapter')
 # A file name (no slash), or a folder from the repository root ending in '/'. No wildcard.
@@ -183,11 +185,14 @@ def load(config: Path) -> dict:
         raise Refusal('the configuration must live outside the repository')
     if not NAMESPACE.fullmatch(text(data['namespace'])):
         raise Refusal('namespace must be 2–20 lowercase letters, digits or internal hyphens')
-    keys(data['ports'], ('guest', 'min', 'max'))
-    for value in data['ports'].values():
-        integer(value, 1024, 65535)
+    keys(data['ports'], ('guest', 'min', 'max'), ('url',))
+    for key in ('guest', 'min', 'max'):
+        integer(data['ports'][key], 1024, 65535)
     if data['ports']['min'] > data['ports']['max']:
         raise Refusal('invalid host port range')
+    if 'url' in data['ports'] and not (len(text(data['ports']['url'])) <= 200 and URL.match(data['ports']['url'])):
+        raise Refusal('ports.url must start with scheme://{host}, such as "http://{host}/docs", in at most '
+                      '200 characters')
     keys(data['resources'], ('cpus', 'memory'))
     integer(data['resources']['cpus'], 1, 16)
     if not re.fullmatch(r'(?:[1-9]|[12][0-9]|3[0-2])g', text(data['resources']['memory'])):
@@ -217,12 +222,16 @@ def load(config: Path) -> dict:
 
 
 def adapter_commands(adapter):
-    """Four bounded argv arrays, run inside the VM only; no shell is involved."""
+    """Optional bounded argv arrays, run inside the VM only; no shell is involved. Fills in serve_timeout."""
     if not isinstance(adapter, dict) or adapter.get('kind') != 'commands':
         raise Refusal('adapter must be {"kind": "commands", ...}')
-    keys(adapter, ('kind', 'build', 'test', 'serve', 'health'))
-    for action in ('build', 'test', 'serve', 'health'):
-        argv = adapter[action]
+    keys(adapter, ('kind',), (*ACTIONS, 'serve_timeout'))
+    if not any(action in adapter for action in ACTIONS):
+        raise Refusal('adapter needs at least one of build, test, serve and health')
+    timeout = adapter.setdefault('serve_timeout', 600)
+    if type(timeout) is not int or not 60 <= timeout <= 7200:
+        raise Refusal('adapter.serve_timeout must be an integer number of seconds in 60..7200')
+    for argv in [adapter[action] for action in ACTIONS if action in adapter]:
         if not isinstance(argv, list) or not 1 <= len(argv) <= 32:
             raise Refusal('adapter commands must be bounded argv arrays (guest only)')
         if any(len(text(a)) > 4096 for a in argv):
@@ -326,6 +335,12 @@ def read_state(config, instance):
     if state.get('name') != instance:
         raise Refusal('state/name mismatch')
     return directory, state
+
+
+def address(config, port) -> str:
+    """Where the operator reaches the published port: ports.url with {host} filled in, or host:port."""
+    host = f'127.0.0.1:{port}'
+    return config['ports']['url'].replace('{host}', host, 1) if 'url' in config['ports'] else host
 
 
 def check_port(config, port):

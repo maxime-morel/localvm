@@ -152,14 +152,24 @@ the VM/Git context and retain their own development commands.
 
 ## build, test, serve, health
 
-They run the four commands of your project's [adapter](configuration.md#keys) **inside the VM**,
-after the guest checks that its Docker Engine is not the host's (`engine` runs that check alone).
-Without an adapter they are refused.
+They run the commands of your project's [adapter](configuration.md#keys) **inside the VM**, after
+the guest checks that its Docker Engine is not the host's (`engine` runs that check alone). A
+command that is not configured is refused, and `engine` is refused without an adapter. `build` and
+`test` stop after 30 minutes.
 
-`serve` launches your application in an existing VM, then prints its published URL
-(`http://127.0.0.1:<port>/`) on success. Whether it rebuilds the application or leaves it running in
-the background depends on your adapter. It also runs while the agent session is open, from another
-terminal.
+`serve` runs the `serve` command, then `health` when it is configured, and prints the address:
+`ports.url` with `{host}` filled in, or `127.0.0.1:<port>`.
+
+| Result | Output |
+|---|---|
+| `health` passes | `ready: <address>` |
+| `health` fails | `serve ran, but health failed`, non-zero exit |
+| no `health` | `started; not checked (no adapter.health): <address>` |
+
+The `serve` command must return: start the application in the background (`docker compose up -d`,
+`nohup ... &`). It is stopped after `adapter.serve_timeout` seconds (default 600). `health` alone
+prints the address after it passes. `serve` also runs while the agent session is open, from another
+terminal; when `ports.url` is set, `agent` shows the address when it opens.
 
 ## prepare and create
 

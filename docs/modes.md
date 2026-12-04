@@ -53,7 +53,7 @@ sbx's clone mode (`sbx create --clone`).
   (see [Network profiles](network.md)). localvm checks all of this again before every command
   (`localvm/vm.py`): the mounts must be exactly none (snapshot) or the one read-only source mount
   (clone).
-- `build`, `test`, `serve` and `health` run your adapter's four commands **inside the VM**. The guest
+- `build`, `test`, `serve` and `health` run your adapter's commands **inside the VM**. The guest
   first checks that its Docker Engine is not the host's (`localvm/guest/guest_common.py`).
 - `agent` opens the agent interactively, with the bypass flag its official kit adds (Claude:
   `--dangerously-skip-permissions`). Running agents that way is the reason for the box.

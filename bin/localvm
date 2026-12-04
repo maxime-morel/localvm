@@ -101,9 +101,9 @@ Validate the configuration and show its path, mode, namespace, state folder,
 adapter, network profile and extra control paths.
 
 An instance keeps the settings it was created with. A changed configuration
-applies to new instances, except review and adapter, read at each command, and
-the network destinations you add, granted at the next agent, handoff or create.
-A destination you remove stays granted to existing instances.
+applies to new instances, except review, adapter and ports.url, read at each
+command, and the network destinations you add, granted at the next agent,
+handoff or create. A destination you remove stays granted to existing instances.
 
   edit     open a copy in your editor ($LOCALVM_EDITOR, $VISUAL or $EDITOR), then
            save it only if it is valid; namespace and repo cannot change while
@@ -333,10 +333,14 @@ HELP
         serve) cat <<'HELP'
 localvm serve [NAME]
 
-Launch your application inside an existing VM using the configured serve command.
-This opens no agent session, and works while one is open. The configuration
-decides whether the application runs in the background and whether it is
-rebuilt; serve prints its published URL after the command succeeds.
+Launch your application inside an existing VM using the configured serve command,
+then check it with the health command when one is configured. This opens no agent
+session, and works while one is open.
+
+serve must return: start the application in the background (docker compose up -d).
+It is stopped after adapter.serve_timeout seconds (default 600). serve prints the
+address (ports.url, or 127.0.0.1:PORT) as ready when health passes, as not checked
+without health; a failed health is an error.
 
 Example: localvm serve t1
 HELP
@@ -345,7 +349,9 @@ HELP
 localvm engine|build|test|serve|health [NAME]
 
 Run the adapter command of the configuration inside the VM. engine checks that
-the VM's Docker Engine is not the host's. All refuse without an adapter.
+the VM's Docker Engine is not the host's. Each command is optional: one that is
+not configured is refused, and engine refuses without an adapter. health prints
+the address after it passes. build and test stop after 1800 seconds.
 
 Example: localvm test t1
 HELP
@@ -796,10 +802,7 @@ main() {
         agent-smoke) helper envelope; helper auth; helper engine-check quiet; helper smoke;;
         *)
             helper envelope
-            helper development "$action"
-            if [[ $action == serve || $action == health ]]; then
-                printf 'Published on the host loopback only: http://127.0.0.1:%s/\n' "$port"
-            fi;;
+            helper development "$action";;
     esac
 }
 

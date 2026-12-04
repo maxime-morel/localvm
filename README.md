@@ -31,7 +31,7 @@ cd ~/localvm-demo
 localvm doctor                            # one line per check, with the fix
 localvm agent claude                      # ask for a change, then quit the agent
 localvm test                              # the demo's tests, inside the VM
-localvm serve                             # prints http://127.0.0.1:<port>/
+localvm serve                             # prints ready: http://127.0.0.1:<port>/
 localvm review                            # read the diff, answer y to apply
 git merge localvm/localvm-demo-t1         # the branch apply created
 localvm destroy                           # type t1 to confirm
@@ -117,7 +117,7 @@ installing, `~/src/localvm/bin/localvm …` works the same.
 | `localvm agent t2` | Reopen `t2` with its saved agent |
 | `localvm agent t2 --resume` | Continue its last conversation |
 | [`localvm test`](docs/commands.md#build-test-serve-health) | Run the project's tests inside the VM |
-| `localvm serve` | Start the app, print `http://127.0.0.1:<port>/` |
+| `localvm serve` | Start the app, check it, print its address |
 | [`localvm review`](docs/review-and-apply.md) | Show each commit `apply` will write, then offer to apply |
 | `localvm review --squash` | Show only the total diff; `apply` makes one commit |
 | [`localvm apply`](docs/review-and-apply.md#apply) | Create `localvm/<name>` from the last review; your tree is untouched |
@@ -140,7 +140,7 @@ change it. Then edit what your project needs:
   of the work goes: start with what your Dockerfile and package manager download, run `create` and
   `build`, and read `sbx policy log` to see what was blocked. An application that discovers its
   destinations while running needs the [open profile](docs/network.md).
-- `adapter`: the four commands `build`, `test`, `serve` and `health`, run inside the VM.
+- `adapter`: up to four commands, `build`, `test`, `serve` and `health`, run inside the VM.
 - `ports.guest`: the port your service listens on in the VM.
 - `mode`: `snapshot` or `clone`.
 

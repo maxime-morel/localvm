@@ -9,11 +9,11 @@ from pathlib import Path
 import re
 import tempfile
 
-from localvm import vm
+from localvm import project, vm
 from localvm.snapshot import Refusal
 
 
-def instructions(state, runner=''):
+def instructions(state, runner='', commands=(), address=''):
     lines = [
         'You are working inside a localvm Docker Sandboxes VM.',
         f'Project workspace: {state["workdir"]}. All edits and Docker operations stay inside this VM.',
@@ -51,16 +51,19 @@ def instructions(state, runner=''):
     if runner:
         lines += [
             'Use these configured development commands inside the VM, from the project workspace:',
-            *[f'  {action}: python3 {runner} {action}' for action in ('build', 'test', 'serve', 'health')],
+            *[f'  {action}: python3 {runner} {action}' for action in commands],
             'They use this VM\'s private Docker engine and the adapter environment, without loading a host .env.',
             'For project test scripts invoked directly, preserve the configured adapter environment.',
             'Compose-backed scripts may require the prefix env UID="$(id -u)" GID="$(id -g)".',
             'Source edits or Git commits alone do not update a running image.',
-            'After a UI/runtime change, check for running jobs, then rebuild/restart with the serve command',
-            'and verify health and the changed response. If a job is active, defer restart and tell the operator.',
-            f'Operator browser URL: http://127.0.0.1:{state["port"]}/ (host loopback, not the guest URL).',
-            'Use the configured health command for the guest endpoint. Report the rebuild and checks performed.',
         ]
+        if 'serve' in commands:
+            lines += ['After a UI/runtime change, check for running jobs, then rebuild/restart with the serve command',
+                      'and verify the changed response. If a job is active, defer restart and tell the operator.']
+        if 'health' in commands:
+            lines.append('Use the configured health command to check the app inside the VM.')
+        lines += [f'Operator address: {address} (host loopback, not reachable from this VM).',
+                  'Report the rebuild and checks performed.']
     else:
         lines.append('No project adapter is configured; inspect the project docs for development commands inside the VM.')
     return '\n'.join(lines)
@@ -98,7 +101,7 @@ def launch(agent, context, extra, *, resume=False, model='', effort='', message=
 
 
 @contextlib.contextmanager
-def session(directory, state, adapter):
+def session(directory, state, adapter, address):
     remote = ''
     try:
         runner = ''
@@ -119,7 +122,8 @@ def session(directory, state, adapter):
                                        (vm.GUEST / 'dev.py', 'dev.py'), (data, 'session.json')):
                     vm.sbx('cp', str(source), state['name'] + ':' + remote + '/' + target)
                 runner = remote + '/dev.py'
-        yield arguments(state['agent'], instructions(state, runner))
+        commands = [action for action in project.ACTIONS if action in (adapter or {})]
+        yield arguments(state['agent'], instructions(state, runner, commands, address))
     finally:
         if remote:
             try:

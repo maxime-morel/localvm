@@ -19,7 +19,7 @@ from tests.support import Workspace, config_data, cwd, make_repo
 
 INFO = {'host_mounts': [], 'runtime_mounts': [], 'mcp_mode': 'static', 'mcp_servers': [],
         'ports': ['127.0.0.1:18400->9010/tcp4'], 'effective_working_dir': dev.SNAPSHOT_WORK}
-CONFIG = {'namespace': 'demo'}
+CONFIG = {'namespace': 'demo', 'ports': {'guest': 9010, 'min': 18400, 'max': 18499}}
 STATE = {'name': 'demo-a', 'port': 18400, 'guest_port': 9010, 'agent': 'codex',
          'network': {'mode': 'restricted', 'allow': [], 'udp': False},
          'mode': 'snapshot', 'workdir': dev.SNAPSHOT_WORK, 'repo': '/home/op/project'}
@@ -707,6 +707,54 @@ class ConfigurationChangeTests(unittest.TestCase):
                 host.instance_operation(config, directory, state, 'network', [])
             self.assertEqual(json.loads((directory / 'state.json').read_text())['network'], network)
 
+    def serve(self, adapter, health_fails=False):
+        config = {**CONFIG, 'config': '/config.json', 'adapter': {'kind': 'commands', 'serve_timeout': 900, **adapter}}
+
+        def development(state, adapter, action):
+            if action == 'health' and health_fails:
+                raise dev.CommandFailed('sbx exec failed (exit 1)')
+        with patch.object(dev, 'credentials_check'), patch.object(dev, 'development', side_effect=development) as run, \
+                patch('sys.stdout', io.StringIO()) as out:
+            host.instance_operation(config, Path('/unused'), {**STATE, 'phase': 'ready'}, 'development', ['serve'])
+        return [c.args[2] for c in run.call_args_list], out.getvalue().splitlines()
+
+    def test_serve_runs_health_when_configured_and_says_ready_only_after_it(self):
+        announce = 'serve: starts the app and must return (timeout 900 s, adapter.serve_timeout)'
+        self.assertEqual(self.serve({'serve': ['up'], 'health': ['check']}),
+                         (['serve', 'health'], [announce, 'ready: 127.0.0.1:18400']))
+        self.assertEqual(self.serve({'serve': ['up']}),
+                         (['serve'], [announce, 'started; not checked (no adapter.health): 127.0.0.1:18400']))
+        with self.assertRaisesRegex(snapshot.Refusal, '^serve ran, but health failed$'):
+            self.serve({'serve': ['up'], 'health': ['check']}, health_fails=True)
+
+    def test_a_failed_adapter_command_is_named_instead_of_the_sbx_transport(self):
+        config = {**CONFIG, 'config': '/config.json', 'adapter': {'kind': 'commands', 'test': ['make'], 'serve': ['up'],
+                                                                  'serve_timeout': 600}}
+        for action in ('test', 'serve'):
+            with patch.object(dev, 'credentials_check'), patch('sys.stdout', io.StringIO()), \
+                    patch.object(dev, 'development', side_effect=dev.CommandFailed('sbx exec failed (exit 1)')):
+                with self.assertRaisesRegex(snapshot.Refusal, f'^{action} failed inside the VM; its output is above$'):
+                    host.instance_operation(config, Path('/unused'), {**STATE, 'phase': 'ready'}, 'development',
+                                            [action])
+
+    def test_a_missing_command_is_refused_before_anything_runs(self):
+        config = {**CONFIG, 'config': '/config.json', 'adapter': {'kind': 'commands', 'build': ['make']}}
+        with patch.object(dev, 'credentials_check') as credentials, patch.object(dev, 'development') as development:
+            with self.assertRaisesRegex(snapshot.Refusal, '^no adapter.health in /config.json$'):
+                host.instance_operation(config, Path('/unused'), {**STATE, 'phase': 'ready'}, 'development',
+                                        ['health'])
+        credentials.assert_not_called()
+        development.assert_not_called()
+        with self.assertRaisesRegex(snapshot.Refusal, '^no adapter in /config.json'):
+            host.resolve({**CONFIG, 'config': '/config.json'}, Path('/unused'), 'engine', 't1', '', False)
+
+    def test_serve_has_its_own_timeout_and_build_keeps_1800_seconds(self):
+        adapter = {'kind': 'commands', 'serve_timeout': 120, 'serve': ['up'], 'build': ['make']}
+        for action, timeout in (('serve', 220), ('build', 1900)):
+            with patch.object(dev, 'sbx'), patch.object(dev, 'guest') as guest:
+                dev.development(STATE, adapter, action)
+            self.assertEqual(guest.call_args.kwargs['timeout'], timeout)
+
     def test_development_commands_run_the_adapter_of_the_configuration(self):
         adapter = {'kind': 'commands', **{a: ['make', a] for a in ('build', 'test', 'serve', 'health')}}
         config = {**CONFIG, 'config': '/config.json', 'adapter': adapter}
@@ -753,6 +801,10 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(lines[0], 'a (demo-a): ready')
         self.assertIn('  mode     snapshot, imported commit aaaaaaaaaaaa', lines)
         self.assertIn('  VM       running, 0 open sessions', lines)
+        self.assertIn('  port     127.0.0.1:18400 -> guest 9010', lines)
+        url = {**CONFIG, 'ports': {**CONFIG['ports'], 'url': 'postgresql://{host}/app'}}
+        self.assertIn('  port     postgresql://127.0.0.1:18400/app -> guest 9010',
+                      host.status_lines(url, {**STATE, 'phase': 'ready', 'source_commit': 'a' * 40}, {}))
         self.assertEqual(lines[-4:], ['', 'next:', '  localvm agent a', '  localvm review a'])
         review = {'patch': 'p', 'sha256': 'f' * 64}
         self.assertEqual(self.lines(review=review)[-1], 'next: localvm apply a')

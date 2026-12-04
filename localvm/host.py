@@ -154,10 +154,18 @@ def next_name(config, root) -> str:
     return f'{config["namespace"]}-t{max(used, default=0) + 1}'
 
 
+def adapter_check(config, action):
+    """engine needs an adapter; every other development action needs its own command."""
+    if not config.get('adapter'):
+        raise Refusal(f'no adapter in {config["config"]}; see docs/configuration.md')
+    if action != 'engine' and action not in config['adapter']:
+        raise Refusal(f'no adapter.{action} in {config["config"]}')
+
+
 def resolve(config, root, action, value, agent, prepare_given):
     """The full instance name a command acts on, its short form, and whether it has no state yet."""
-    if action in ('engine', 'build', 'test', 'serve', 'health') and not config.get('adapter'):
-        raise Refusal(f'no adapter in {config["config"]}; see docs/configuration.md')
+    if action in ('engine', *project.ACTIONS):
+        adapter_check(config, action)
     names = active(root)
     if value:
         instance = project.expand(config, value)
@@ -499,7 +507,7 @@ def status_lines(config, state, info, targets=()) -> list[str]:
             f'  agent    {state["agent"]}',
             *([f'  handoff  {links}'] if links else []),
             f'  network  {network_line(state["network"])}',
-            f'  port     http://127.0.0.1:{state["port"]}/ -> guest {state["guest_port"]}',
+            f'  port     {project.address(config, state["port"])} -> guest {state["guest_port"]}',
             f'  VM       {vm_line}',
             f'  review   {review_line}',
             *prompt.next_lines(*steps)]
@@ -705,7 +713,30 @@ def edit_config(config, root):
     print(f'saved: {target}')
     if live:
         print(f'{", ".join(live)} {"keeps its" if len(live) == 1 else "keep their"} creation settings; review, '
-              'adapter and new network destinations apply now')
+              'adapter, ports.url and new network destinations apply now')
+
+
+def run_adapter(state, adapter, action):
+    """An adapter command, its output streamed; a failure names the command, not the sbx transport."""
+    try:
+        dev.development(state, adapter, action)
+    except dev.CommandFailed:
+        raise Refusal(f'{action} failed inside the VM; its output is above') from None
+
+
+def serve(config, state):
+    """serve must return; health, when configured, decides whether the address is announced as ready."""
+    adapter, address = config['adapter'], project.address(config, state['port'])
+    print(f'serve: starts the app and must return (timeout {adapter["serve_timeout"]} s, adapter.serve_timeout)')
+    run_adapter(state, adapter, 'serve')
+    if 'health' not in adapter:
+        print(f'started; not checked (no adapter.health): {address}')
+        return
+    try:
+        dev.development(state, adapter, 'health')
+    except dev.CommandFailed:
+        raise Refusal('serve ran, but health failed') from None
+    print(f'ready: {address}')
 
 
 PROJECT_OPERATIONS = {'context', 'config', 'init-guard', 'init-settings', 'transport-global', 'list', 'resolve',
@@ -728,7 +759,8 @@ def project_operation(config, root, operation, args):
     elif operation == 'config' and args == ['--path']:
         print(config['config'])
     elif operation == 'config':
-        adapter = 'build, test, serve, health' if config.get('adapter') else 'none (build|test|serve|health refused)'
+        adapter = (', '.join(a for a in project.ACTIONS if a in config['adapter']) if config.get('adapter')
+                   else 'none (build|test|serve|health refused)')
         print(f'config:    {config["config"]}\nrepo:      {config["repo"]}\nmode:      {config["mode"]}\n'
               f'namespace: {config["namespace"]}\nstate:     {root}\n'
               f'adapter:   {adapter}\n'
@@ -872,15 +904,18 @@ def instance_operation(config, directory, state, operation, args):
         if state['phase'] != 'ready':
             raise Refusal(f'development needs a completed bootstrap; run localvm create '
                           f'{project.short(config, instance)}')
-        if len(args) != 1 or args[0] not in ('engine', 'build', 'test', 'serve', 'health'):
+        if len(args) != 1 or args[0] not in ('engine', *project.ACTIONS):
             raise Refusal('unknown development action')
-        if not config.get('adapter'):
-            raise Refusal(f'no adapter in {config["config"]}; see docs/configuration.md')
+        adapter_check(config, args[0])
         dev.credentials_check(state)
         if args[0] == 'engine':
             print(engine_line(dev.development(state, config['adapter'], 'engine', capture=True)))
+        elif args[0] == 'serve':
+            serve(config, state)
         else:
-            dev.development(state, config['adapter'], args[0])
+            run_adapter(state, config['adapter'], args[0])
+            if args[0] == 'health':
+                print(f'ready: {project.address(config, state["port"])}')
     elif operation == 'copy':
         if state['phase'] != 'ready':
             raise Refusal('copy needs a ready instance; run localvm create first')
@@ -897,7 +932,10 @@ def instance_operation(config, directory, state, operation, args):
         # After a handoff, its first session's choices win; they are used once.
         once = handoff.session_once(directory, state)
         # bin/localvm refused already, before preparing anything, without a terminal.
-        with agent_context.session(directory, state, config.get('adapter')) as context:
+        address = project.address(config, state['port'])
+        if 'url' in config['ports']:
+            print(f'app: {address} (after localvm serve)')
+        with agent_context.session(directory, state, config.get('adapter'), address) as context:
             launch = agent_context.launch(state['agent'], context, extra,
                                           resume=once.get('resume') or resume == 'true',
                                           model=once.get('model') or model, effort=once.get('effort') or effort,
