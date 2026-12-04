@@ -145,7 +145,7 @@ def verify_start(repo: Path, state: dict) -> dict[str, str]:
     cloned = branches(repo, state['name'])
     if cloned.get(state['branch']) != state['base']:
         raise Refusal('the VM clone does not start at the prepared commit; VM preserved, '
-                      'destroy it by hand (README: "Recovering an interrupted creation")')
+                      'destroy it by hand (docs/troubleshooting.md: "Recovering an interrupted creation")')
     return cloned
 
 

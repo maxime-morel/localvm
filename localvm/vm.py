@@ -430,7 +430,8 @@ def create_guard(directory, state):
     """Validate creation/resumption; lifecycle sequencing lives in bin/localvm."""
     if not state.get('id') and state.get('phase') == 'creating':
         raise Refusal('incomplete creation (interrupted, timed out, or sbx left something behind); manual '
-                      'recovery required (README: "Recovering an interrupted creation"); no adoption or retry')
+                      'recovery required (docs/troubleshooting.md: "Recovering an interrupted creation"); '
+                      'no adoption or retry')
     facts = requirements()
     settings_check()
     udp_check(state)

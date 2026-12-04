@@ -124,7 +124,7 @@ localvm destroy t1
 ## An instance with open outbound TCP
 
 Some applications discover their destinations while running (a crawler, a link checker, a tool that
-calls URLs its users type). The [network profiles](../README.md#network-profiles) describe the open
+calls URLs its users type). The [network profiles](../docs/network.md) describe the open
 profile and its trade-off: every destination, for the application and for the agent.
 
 The profile is part of the configuration's binding, so changing it makes existing instances refuse

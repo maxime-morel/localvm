@@ -92,7 +92,7 @@ def release_failed_create(config, directory, state):
     """
     if not left_nothing(state):
         print('sbx create failed and may have left a VM or a remote behind; the instance stays in '
-              'creating (README: "Recovering an interrupted creation")', file=sys.stderr)
+              'creating (docs/troubleshooting.md: "Recovering an interrupted creation")', file=sys.stderr)
         return
     state['phase'] = 'prepared'
     dev.save(directory, state)
@@ -158,7 +158,7 @@ def next_name(config, root) -> str:
 def resolve(config, root, action, value, agent, prepare_given):
     """The full instance name a command acts on, its short form, and whether it has no state yet."""
     if action in ('engine', 'build', 'test', 'serve', 'health') and not config.get('adapter'):
-        raise Refusal(f'no adapter in {config["config"]}; see README')
+        raise Refusal(f'no adapter in {config["config"]}; see docs/configuration.md')
     names = active(root)
     if value:
         instance = project.expand(config, value)
@@ -480,7 +480,7 @@ def status_lines(config, state, info, targets=()) -> list[str]:
         hint = f'localvm agent {short}'
     elif phase in ('creating', 'created'):
         hint = (f'localvm create {short}' if phase == 'created'
-                else 'README "Recovering an interrupted creation"')
+                else 'docs/troubleshooting.md "Recovering an interrupted creation"')
     elif review_line == 'not applied':
         hint = f'localvm apply {short}'
     elif review_line.startswith('applied'):
@@ -824,7 +824,7 @@ def instance_operation(config, directory, state, operation, args):
         if len(args) != 1 or args[0] not in ('engine', 'build', 'test', 'serve', 'health'):
             raise Refusal('unknown development action')
         if not config.get('adapter'):
-            raise Refusal(f'no adapter in {config["config"]}; see README')
+            raise Refusal(f'no adapter in {config["config"]}; see docs/configuration.md')
         dev.credentials_check(state)
         if args[0] == 'engine':
             print(engine_line(dev.development(state, 'engine', capture=True)))
