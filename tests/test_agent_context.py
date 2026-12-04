@@ -43,13 +43,34 @@ class AgentContextTests(unittest.TestCase):
             state = {**self.state, 'agent': agent}
             with patch.object(vm, 'require_agent_auth'), patch.object(vm, 'envelope'), \
                     patch.object(vm, 'sbx') as sbx:
-                host.instance_operation({}, self.root, state, 'interactive', ['--', 'literal prompt'])
+                host.instance_operation({}, self.root, state, 'interactive', ['false', '', '', '--', 'literal prompt'])
             args = sbx.call_args.args
             self.assertEqual(args[:4], ('run', '--name', 'demo-t2', '--'))
             self.assertEqual(args[-2:], ('--', 'literal prompt'))
             self.assertIn('developer_instructions=' if agent == 'codex' else '--append-system-prompt',
                           ' '.join(args[4:-2]))
             self.assertTrue(sbx.call_args.kwargs['interactive'])
+
+    def test_resume_model_effort_and_first_message_use_each_cli_spelling_once(self):
+        context, extra = ['CONTEXT'], ['--no-alt-screen']
+        self.assertEqual(agent_context.launch('codex', context, extra, resume=True, model='gpt-5.5', effort='high',
+                                              message='-x'),
+                         ['resume', '--last', 'CONTEXT', '--no-alt-screen', '-m', 'gpt-5.5',
+                          '-c', 'model_reasoning_effort="high"', '--', '-x'])
+        self.assertEqual(agent_context.launch('claude', context, [], resume=True, model='opus', effort='max',
+                                              message='go on'),
+                         ['--continue', 'CONTEXT', '--model', 'opus', '--effort', 'max', '--', 'go on'])
+        for agent in ('codex', 'claude'):
+            self.assertEqual(agent_context.launch(agent, context, extra), ['CONTEXT', '--no-alt-screen'])
+        for model, effort in (('a b', ''), ('x' * 65, ''), ('', 'High'), ('', 'high"; x="y')):
+            with self.subTest(model=model, effort=effort), self.assertRaises(Refusal):
+                agent_context.launch('codex', context, [], model=model, effort=effort)
+        with patch.object(vm, 'require_agent_auth'), patch.object(vm, 'envelope'), patch.object(vm, 'sbx') as sbx:
+            host.instance_operation({}, self.root, {**self.state, 'agent': 'claude'}, 'interactive',
+                                    ['true', 'opus', '', '--', 'first'])
+        args = sbx.call_args.args
+        self.assertEqual(args[4], '--continue')
+        self.assertEqual(args[-4:], ('--model', 'opus', '--', 'first'))
 
     def test_configured_commands_are_dispatched_in_the_workspace_without_editing_project_instructions(self):
         remote = Path('/tmp/localvm-session-' + uuid.uuid4().hex[:10])

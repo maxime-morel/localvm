@@ -13,6 +13,8 @@ from localvm.snapshot import clean_env
 from tests.support import CHECKOUT, CLI, in_terminal
 
 CODEX_TEXT_ARGS = ['--no-alt-screen', '-c', 'tui.copy_on_select="never"']
+# The interactive operation receives --resume, --model and --effort first: none by default.
+SESSION = ['interactive', 'false', '', '']
 
 FAKE_HOST = '''import json,sys
 from pathlib import Path
@@ -125,7 +127,7 @@ class BashLifecycleTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([c[0] for c in calls], expected)
         self.assertEqual(calls[-2], ['engine-check', 'quiet'])
-        self.assertEqual(calls[-1], ['interactive', '--no-alt-screen', '-c', 'tui.copy_on_select="never"', '--', prompt])
+        self.assertEqual(calls[-1], [*SESSION, *CODEX_TEXT_ARGS, '--', prompt])
         self.assertIn('Opening codex in test (demo-test).', result.stdout)
         self.assertIn('next: localvm review test', result.stdout)
         self.assert_stops_at_each_guard('agent', ['demo-test'], expected,
@@ -169,14 +171,36 @@ class BashLifecycleTests(unittest.TestCase):
         self.assertIn('needs a terminal', result.stderr)
         self.assertEqual(calls, [])
 
+    def test_resume_model_and_effort_reach_the_session_literally(self):
+        result, calls = self.execute('agent', 't2', '--resume', '--model', 'gpt-5.5', '--effort', 'high',
+                                     '--prompt', 'go on')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls[-1], ['interactive', 'true', 'gpt-5.5', 'high', *CODEX_TEXT_ARGS, '--', 'go on'])
+        for args, message in ((('--model', 'a b'), '--model takes one word'),
+                              (('--model', ''), '--model takes one word'),
+                              (('--model', 'x' * 65), '--model takes one word'),
+                              (('--effort', 'High'), '--effort takes one lowercase word'),
+                              (('--effort', '$(id)'), '--effort takes one lowercase word')):
+            with self.subTest(args=args):
+                result, calls = self.execute('agent', 't2', *args)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(calls, [])
+        # A new instance has no conversation yet: refused after resolution, before the lock or prepare.
+        result, calls = self.execute('agent', 't3', 'codex', '--resume', new=True, phase='prepared', vm_id='')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('t3 has no conversation to resume yet', result.stderr)
+        self.assertEqual([c[0] for c in calls], ['context', 'resolve'])
+        self.assertFalse((self.root / 'private state/.demo-t3.lock').exists())
+
     def test_codex_uses_text_mode_by_default_with_an_explicit_fullscreen_escape(self):
         for args in ((), ('--text-terminal',)):
             result, calls = self.execute('agent', 't2', *args)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(calls[-1], ['interactive', *CODEX_TEXT_ARGS])
+            self.assertEqual(calls[-1], [*SESSION, *CODEX_TEXT_ARGS])
         result, calls = self.execute('agent', 't2', 'codex', '--fullscreen')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls[-1], ['interactive', '-c', 'tui.alternate_screen="always"'])
+        self.assertEqual(calls[-1], [*SESSION, '-c', 'tui.alternate_screen="always"'])
 
     def test_short_aliases_use_the_same_operations_options_and_help(self):
         cases = (('ls', 'list', ()), ('ls', 'list', ('--names',)),
@@ -200,7 +224,7 @@ class BashLifecycleTests(unittest.TestCase):
                                                      'transport'])
         self.assertEqual(calls[1], ['resolve', 'agent', 't2', 'claude', 'true'])
         self.assertEqual(calls[2], ['prepare', 'claude', 'v1', '18401', 'false'])
-        self.assertEqual(calls[-1], ['interactive'])
+        self.assertEqual(calls[-1], SESSION)
         self.assertNotIn('next: localvm create', result.stdout)
         # An existing instance is not prepared again: resolve decides, and refuses prepare options.
         _, calls = self.execute('agent', phase='ready')
@@ -210,7 +234,7 @@ class BashLifecycleTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(calls[1], ['resolve', 'agent', 'test', 'codex', 'false'])
         self.assertNotIn('prepare', [c[0] for c in calls])
-        self.assertEqual(calls[-1], ['interactive', *CODEX_TEXT_ARGS])
+        self.assertEqual(calls[-1], [*SESSION, *CODEX_TEXT_ARGS])
 
     def test_every_instance_command_stops_at_each_failed_guard(self):
         scenarios = {
@@ -245,9 +269,9 @@ class BashLifecycleTests(unittest.TestCase):
     def test_claude_start_relies_on_the_kit_bypass_flag_and_passes_the_prompt_literally(self):
         result, calls = self.execute('agent', 'demo-test', '--prompt', '-x', agent='claude')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls[-1], ['interactive', '--', '-x'])
+        self.assertEqual(calls[-1], [*SESSION, '--', '-x'])
         _, calls = self.execute('agent', 'demo-test', agent='claude')
-        self.assertEqual(calls[-1], ['interactive'])
+        self.assertEqual(calls[-1], SESSION)
 
     def test_review_apply_and_status_pass_their_options_literally(self):
         _, calls = self.execute('review', 'demo-test', '--no-pager')
@@ -375,7 +399,7 @@ class BashLifecycleTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         seen = [json.loads(line) for line in holders.read_text().splitlines()]
         self.assertEqual((seen[2], seen[-1]), ('agent', 'session'))
-        self.assertEqual(calls[-1], ['interactive', *CODEX_TEXT_ARGS])
+        self.assertEqual(calls[-1], [*SESSION, *CODEX_TEXT_ARGS])
         self.assertEqual(lock.read_text(), '')
 
     def test_serve_during_an_agent_session_explains_how_to_retry(self):
@@ -472,7 +496,7 @@ class BashLifecycleTests(unittest.TestCase):
                 self.assertIn('\nExample: ', text)
         # A literal -h given as a value is never taken for help.
         _, calls = self.execute('agent', 'demo-test', '--prompt', '-h')
-        self.assertEqual(calls[-1], ['interactive', *CODEX_TEXT_ARGS, '--', '-h'])
+        self.assertEqual(calls[-1], [*SESSION, *CODEX_TEXT_ARGS, '--', '-h'])
 
     def test_completion_offers_instance_names_from_the_state_only_listing(self):
         script = subprocess.run(['/bin/bash', str(self.root / 'bin/localvm'), 'completion', 'bash'],
@@ -491,7 +515,9 @@ class BashLifecycleTests(unittest.TestCase):
                  'COMP_WORDS=(localvm cp copy); COMP_CWORD=2; _localvm; echo "${COMPREPLY[*]}"\n'
                  'COMP_WORDS=(localvm agent co); COMP_CWORD=2; _localvm; echo "${COMPREPLY[*]}"\n'
                  'COMP_WORDS=(localvm agent t2 cla); COMP_CWORD=3; _localvm; echo "${COMPREPLY[*]}"\n'
-                 'COMP_WORDS=(localvm agent codex co); COMP_CWORD=3; _localvm; echo "${COMPREPLY[*]}"\n')
+                 'COMP_WORDS=(localvm agent codex co); COMP_CWORD=3; _localvm; echo "${COMPREPLY[*]}"\n'
+                 'COMP_WORDS=(localvm agent t2 --model x --e); COMP_CWORD=5; _localvm; echo "${COMPREPLY[*]}"\n'
+                 'COMP_WORDS=(localvm agent t2 --model c); COMP_CWORD=4; _localvm; echo "${COMPREPLY[*]}"\n')
         env = {**clean_env(), 'PATH': f'{fake}:{clean_env()["PATH"]}', 'LOG': str(log)}
         (self.root / 'copy-input').touch()
         out = subprocess.run(['/bin/bash', '-c', probe], capture_output=True, text=True, env=env,
@@ -505,6 +531,9 @@ class BashLifecycleTests(unittest.TestCase):
         self.assertEqual(out[6], 'codex')
         self.assertEqual(out[7], 'claude')
         self.assertEqual(out[8], '')
+        # The model is one free word: the value after --model is never completed nor taken for an agent.
+        self.assertEqual(out[9], '--effort')
+        self.assertEqual(out[10], '')
         self.assertEqual(log.read_text().splitlines(), ['list --names', '--config f.json list --names',
                                                        'list --names', 'list --names'])
 

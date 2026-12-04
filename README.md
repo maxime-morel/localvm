@@ -207,7 +207,8 @@ Project commands:
 Instance commands. NAME is short (t1) or full (<namespace>-t1); without NAME,
 the project's only active instance:
   agent [NAME] [AGENT]  [--commit REF] [--port PORT] [--committed-only]
-                        [--prompt TEXT] [--text-terminal|--fullscreen]
+                        [--prompt TEXT] [--resume] [--model M] [--effort E]
+                        [--text-terminal|--fullscreen]
   review [NAME]         [--no-pager]
   apply [NAME]          [--allow-control-files] [--ref BRANCH] [--replace]
   destroy [NAME]        [--confirm NAME]
@@ -249,6 +250,7 @@ the selected agent and instance before opening the session.
 | `localvm agent t2 codex` | Create or open `t2` with Codex. Refuse if it already belongs to Claude. |
 | `localvm agent t2` | Open `t2` with its saved agent. |
 | `localvm agent` | Open the only active instance with its saved agent. |
+| `localvm agent t2 --resume` | Open `t2` and continue its last conversation. |
 
 `claude` works in the same positions. The bare words `codex` and `claude` select a provider;
 to address an instance with one of those short names, use its full name, such as `demo-codex`.
@@ -262,7 +264,9 @@ The `--agent codex` spelling is accepted too, for compatibility; combining it wi
   `agent` opens the agent; it does not launch your application. Without a terminal, `agent` refuses
   before preparing anything; scripts use `prepare`, `create` and `agent-smoke`. Codex runs in its
   text-terminal mode by default (`--text-terminal` spells it out); `--fullscreen` opts into the
-  alternate screen.
+  alternate screen. `--resume` continues the instance's last conversation (Claude `--continue`, Codex
+  `resume --last`). `--model` and `--effort` choose the model and reasoning effort for this session
+  only; each takes one word, passed as is, and the agent itself refuses an unknown value.
 - `serve`: launches your application inside an existing VM with the configured adapter command,
   then prints its published URL on success. Whether it rebuilds the application or leaves it running
   in the background depends on your configuration. Exit the agent before running `serve`; the VM

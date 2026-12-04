@@ -35,7 +35,8 @@ Project commands:
 Instance commands. NAME is short (t1) or full (<namespace>-t1); without NAME,
 the project's only active instance:
   agent [NAME] [AGENT]  [--commit REF] [--port PORT] [--committed-only]
-                        [--prompt TEXT] [--text-terminal|--fullscreen]
+                        [--prompt TEXT] [--resume] [--model M] [--effort E]
+                        [--text-terminal|--fullscreen]
   review [NAME]         [--no-pager]
   apply [NAME]          [--allow-control-files] [--ref BRANCH] [--replace]
   destroy [NAME]        [--confirm NAME]
@@ -132,7 +133,8 @@ HELP
         ;;
         agent|start) cat <<'HELP'
 localvm agent [NAME] [AGENT] [--commit REF] [--port PORT] [--committed-only]
-                           [--prompt TEXT] [--text-terminal|--fullscreen]
+                           [--prompt TEXT] [--resume] [--model M] [--effort E]
+                           [--text-terminal|--fullscreen]
 
 Open the agent in the VM, in this terminal. When NAME has no state yet, agent
 first prepares it (AGENT is then required) and creates its VM. Without NAME:
@@ -156,6 +158,9 @@ start is a compatibility alias for agent.
   --port PORT       host loopback port (default: the first free one of the range)
   --committed-only  accept a dirty working tree; only the commit is used
   --prompt TEXT     first message to the agent
+  --resume          continue the instance's last conversation (an existing instance only)
+  --model M         the model for this session, as the agent's CLI names it (one word)
+  --effort E        the reasoning effort for this session, such as low, medium or high
   --text-terminal   Codex only: explicit spelling of the default scrollback mode
   --fullscreen      Codex only: opt into the alternate-screen interface instead
 
@@ -330,7 +335,7 @@ _localvm() {
         --agent) mapfile -t COMPREPLY < <(compgen -W 'claude codex' -- "$cur"); return;;
         --mode) mapfile -t COMPREPLY < <(compgen -W 'snapshot clone' -- "$cur"); return;;
         --confirm) mapfile -t COMPREPLY < <(compgen -W "$(localvm "${config[@]}" list --names 2>/dev/null)" -- "$cur"); return;;
-        --commit|--port|--prompt|--ref|--namespace) COMPREPLY=(); return;;
+        --commit|--port|--prompt|--ref|--namespace|--model|--effort) COMPREPLY=(); return;;
     esac
     local words='' names=''
     case $command in
@@ -345,11 +350,12 @@ _localvm() {
         init) words='--namespace --mode';;
         list) words='--names';;
         agent|start)
-            words='--agent --commit --port --committed-only --prompt --text-terminal --fullscreen'
+            words='--agent --commit --port --committed-only --prompt --resume --model --effort
+                   --text-terminal --fullscreen'
             local provider_selected=false
             for ((i = position + 1; i < COMP_CWORD; i++)); do
                 case ${COMP_WORDS[i]} in
-                    --prompt|--port|--commit) ((i++));;
+                    --prompt|--port|--commit|--model|--effort) ((i++));;
                     --agent|codex|claude) provider_selected=true;;
                 esac
             done
@@ -417,7 +423,7 @@ main() {
     declare -A accepted=(
         [init]='--namespace --mode' [list]='--names' [status]='--json'
         [prepare]='--agent --commit --port --committed-only'
-        [agent]='--agent --commit --port --committed-only --prompt --text-terminal --fullscreen'
+        [agent]='--agent --commit --port --committed-only --prompt --resume --model --effort --text-terminal --fullscreen'
         [review]='--no-pager' [apply]='--allow-control-files --ref --replace' [destroy]='--confirm')
     declare -A options=()
     while [[ $# -gt 0 ]]; do
@@ -439,7 +445,7 @@ main() {
             || fail "unexpected argument for $action: $option; see localvm help $action"
         [[ -z ${options[$option]+set} ]] || fail "duplicate $option"
         case "$option" in
-            --committed-only|--text-terminal|--fullscreen|--no-pager|--allow-control-files|--replace|--json|--names)
+            --committed-only|--text-terminal|--fullscreen|--resume|--no-pager|--allow-control-files|--replace|--json|--names)
                 options[$option]=true; shift;;
             *) [[ $# -ge 2 ]] || fail "$option needs a value"; options[$option]=$2; shift 2;;
         esac
@@ -458,6 +464,10 @@ main() {
     fi
     [[ -n $commit && $commit != -* ]] || fail '--commit needs a commit or ref'
     [[ -z $port || $port =~ ^[0-9]+$ ]] || fail '--port must be a number'
+    model=${options[--model]-} effort=${options[--effort]-}
+    [[ -z ${options[--model]+set} || $model =~ ^[A-Za-z0-9._:-]{1,64}$ ]] \
+        || fail '--model takes one word of letters, digits, ".", "_", ":" or "-"'
+    [[ -z ${options[--effort]+set} || $effort =~ ^[a-z]{1,16}$ ]] || fail '--effort takes one lowercase word, such as high'
     # Before any side effect: agent would otherwise prepare and create a new instance, then refuse.
     [[ -z ${options[--text-terminal]:-} || -z ${options[--fullscreen]:-} ]] \
         || fail '--text-terminal and --fullscreen cannot be combined'
@@ -521,6 +531,9 @@ main() {
     instance=${resolved[0]}
     short=${resolved[1]}
     new=${resolved[2]}
+    if [[ -n ${options[--resume]:-} && $new == new ]]; then
+        fail "$short has no conversation to resume yet; run localvm agent $short without --resume"
+    fi
     if [[ $action == destroy ]]; then
         if [[ -n $confirm ]]; then
             [[ $confirm == "$instance" || $confirm == "$short" ]] || fail "destroy needs --confirm $short"
@@ -608,7 +621,7 @@ Then run: localvm serve $short"
         if [[ -n ${options[--prompt]+set} ]]; then agent_args+=(-- "${options[--prompt]}"); fi
         printf 'session\n' > "$lock_file"
         printf 'Opening %s in %s (%s).\n' "$agent" "$short" "$instance"
-        helper interactive "${agent_args[@]}"
+        helper interactive "${options[--resume]:-false}" "$model" "$effort" "${agent_args[@]}"
         printf 'next: localvm review %s\n' "$short"
         exit 0
     fi

@@ -686,12 +686,17 @@ def instance_operation(config, directory, state, operation, args):
     elif operation == 'interactive':
         if state['phase'] != 'ready':
             raise Refusal('incomplete bootstrap')
+        resume, model, effort, *extra = args
+        message = None
+        if '--' in extra:
+            extra, message = extra[:extra.index('--')], extra[extra.index('--') + 1]
         dev.require_agent_auth(state)
         dev.envelope(directory, state)
         # bin/localvm refused already, before preparing anything, without a terminal.
         with agent_context.session(directory, state) as context:
-            dev.sbx('run', '--name', instance, '--', *context, *args,
-                    capture=False, timeout=None, interactive=True)
+            launch = agent_context.launch(state['agent'], context, extra, resume=resume == 'true',
+                                          model=model, effort=effort, message=message)
+            dev.sbx('run', '--name', instance, '--', *launch, capture=False, timeout=None, interactive=True)
     elif operation == 'shell':
         if state['phase'] != 'ready':
             raise Refusal(f'shell needs a completed bootstrap; run localvm create {project.short(config, instance)}')

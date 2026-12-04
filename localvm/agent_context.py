@@ -62,6 +62,30 @@ def arguments(agent, text):
     return ['--append-system-prompt', text]
 
 
+# One word each: no CLI lists its models reliably, so the agent itself refuses an unknown value.
+MODEL = re.compile(r'[A-Za-z0-9._:-]{1,64}')
+EFFORT = re.compile(r'[a-z]{1,16}')
+
+
+def launch(agent, context, extra, *, resume=False, model='', effort='', message=None):
+    """The arguments after the kit's own command, which already holds the bypass flag.
+
+    Codex resumes through its `resume --last` subcommand, which takes the other options after it.
+    """
+    if model and not MODEL.fullmatch(model):
+        raise Refusal('the model must be one word of letters, digits, ".", "_", ":" or "-"')
+    if effort and not EFFORT.fullmatch(effort):
+        raise Refusal('the effort must be one lowercase word, such as high')
+    if agent == 'codex':
+        options = [*(['-m', model] if model else []),
+                   *(['-c', f'model_reasoning_effort="{effort}"'] if effort else [])]
+        start = ['resume', '--last'] if resume else []
+    else:
+        options = [*(['--model', model] if model else []), *(['--effort', effort] if effort else [])]
+        start = ['--continue'] if resume else []
+    return [*start, *context, *extra, *options, *([] if message is None else ['--', message])]
+
+
 @contextlib.contextmanager
 def session(directory, state):
     remote = ''
