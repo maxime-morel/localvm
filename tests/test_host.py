@@ -615,8 +615,8 @@ class ShellAndRemovalTests(unittest.TestCase):
             with self.subTest(code=code), patch.object(dev.subprocess, 'run') as run:
                 run.return_value.returncode = code
                 dev.shell(state)
-        self.assertEqual(run.call_args.args[0], ['sbx', '--no-input', 'exec', '-it', '-w', dev.SNAPSHOT_WORK,
-                                                 'demo-a', 'bash'])
+        self.assertEqual(run.call_args.args[0], ['sbx', '--no-input', 'exec', '-it', '-e', 'PAGER=less',
+                                                 '-w', dev.SNAPSHOT_WORK, 'demo-a', 'bash'])
         self.assertNotIn('ANTHROPIC_API_KEY', run.call_args.kwargs['env'])
         with patch.object(dev.subprocess, 'run') as run:
             run.return_value.returncode = 125

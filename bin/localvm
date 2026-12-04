@@ -384,10 +384,15 @@ _localvm() {
             if ((COMP_CWORD == position + 1)); then names=$(localvm "${config[@]}" list --names 2>/dev/null); fi;;
     esac
     case $command in
-        '') words='--config init config doctor init-policy list ls completion help agent handoff review apply
-                   destroy status shell ssh stop prepare create engine build test serve health agent-smoke copy cp';;
-        help) words='init config doctor init-policy list ls completion help agent handoff review apply destroy
-                     status shell ssh stop prepare create engine build test serve health agent-smoke copy cp';;
+        ''|help)
+            words='init config doctor init-policy list completion help agent handoff review apply destroy status
+                   shell stop prepare create engine build test serve health agent-smoke copy'
+            [[ -n $command ]] || words="--config $words"
+            # An alias only when the typed word does not also start its command: ss offers ssh, s does not.
+            local pair
+            for pair in start:agent ls:list cp:copy ssh:shell; do
+                [[ ${pair#*:} == "$cur"* ]] || words+=" ${pair%:*}"
+            done;;
         init) words='--namespace --mode';;
         list) words='--names';;
         agent|start|handoff)

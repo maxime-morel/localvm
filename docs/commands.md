@@ -49,7 +49,8 @@ Aliases use the exact same arguments, checks, lock and help as their full comman
 
 For example, `localvm ls`, `localvm cp ./data/runs/run-a vm:data/runs/` and `localvm ssh t2` work
 inside the project. `localvm help cp` and `localvm cp --help` show the same help as `copy`;
-completion supports aliases too.
+completion supports aliases too, but offers one only when what you typed does not also start its
+command: `ss` offers `ssh`, `s` does not.
 
 Bash completion (installed by `install.sh`, or `localvm completion bash`) covers commands, options,
 the names of the project's active instances (also after `--from`) and the values of `--note`.
