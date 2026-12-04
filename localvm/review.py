@@ -3,6 +3,7 @@
 """Review and apply the VM's work. What comes back is untrusted; only what was reviewed is applied."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 from pathlib import Path
@@ -10,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import unicodedata
 
 from localvm import clone, project, prompt, vm
 from localvm.snapshot import Refusal, clean_env, git, omitted, operator_identity
@@ -48,6 +50,11 @@ def extra_controls(config: dict) -> list[str]:
     return config.get('review', {}).get('control_paths', [])
 
 
+def squash_default(config: dict) -> bool:
+    """The project's review.squash (validated by project.load): one commit per review by default."""
+    return config.get('review', {}).get('squash', False)
+
+
 def control_paths(diff: bytes, extra=()) -> list[str]:
     # Git quotes unusual names. Keep the entire escaped header when parsing is
     # ambiguous: this is a warning inventory, never an allowlist for application.
@@ -84,19 +91,24 @@ def warning(diff: bytes, extra=()) -> str:
             + (inventory or '  none identified; this is not a safety guarantee'))
 
 
-def summary(diff: bytes) -> str:
-    """One `+added -removed path` line per file of a Git diff."""
-    rows: list[list] = []
+def rows(diff: bytes) -> list[list]:
+    """[added, removed, quoted path] per file of a Git diff."""
+    found: list[list] = []
     in_hunk = False
     for line in diff.split(b'\n'):
         if line.startswith(b'diff --git '):
-            rows.append([0, 0, json.dumps(header_name(line)[0], ensure_ascii=True)])
+            found.append([0, 0, json.dumps(header_name(line)[0], ensure_ascii=True)])
             in_hunk = False
         elif line.startswith(b'@@'):
             in_hunk = True
-        elif rows and in_hunk and line[:1] in (b'+', b'-'):
-            rows[-1][0 if line[:1] == b'+' else 1] += 1
-    return '\n'.join(f'  +{a} -{r}  {n}' for a, r, n in rows) or '  none'
+        elif found and in_hunk and line[:1] in (b'+', b'-'):
+            found[-1][0 if line[:1] == b'+' else 1] += 1
+    return found
+
+
+def summary(diff: bytes) -> str:
+    """One `+added -removed path` line per file of a Git diff."""
+    return '\n'.join(f'  +{a} -{r}  {n}' for a, r, n in rows(diff)) or '  none'
 
 
 def color_of(line: bytes) -> str:
@@ -128,8 +140,158 @@ def show(document: bytes, pager: bool) -> None:
         sys.stdout.flush()
 
 
-def review_snapshot(directory: Path, state: dict, extra=()) -> bytes:
-    patch = vm.diff(state)
+MAX_COMMITS = 100
+MAX_PATCHES = 32 * 1024**2
+MAX_PATCH = 32 * 1024**2
+MAX_SUBJECT = 200
+MAX_MESSAGE = 8 * 1024
+COMMIT_ID = re.compile(r'[0-9a-f]{40,64}')
+# Lines such as Signed-off-by or Co-authored-by say who certifies or co-wrote a commit. An agent can
+# neither sign the Developer Certificate of Origin for the operator nor name co-authors: such lines
+# are removed, and the author of every applied commit already names the agent.
+IDENTITY_TRAILER = re.compile(r'[ \t]*[A-Za-z0-9][A-Za-z0-9-]*-by[ \t]*:', re.IGNORECASE)
+
+
+def clean_message(raw: bytes) -> str:
+    """An agent's commit message as it enters the history: no control or format characters,
+    no identity trailers, bounded in size."""
+    text = raw.decode('utf-8', 'replace').replace('\r\n', '\n').replace('\r', '\n').replace('\t', ' ')
+    text = ''.join(c for c in text if c == '\n' or not unicodedata.category(c).startswith('C'))
+    lines = [line.rstrip() for line in text.split('\n') if not IDENTITY_TRAILER.match(line)]
+    text = re.sub(r'\n{3,}', '\n\n', '\n'.join(lines)).strip()
+    if not text:
+        return 'localvm: commit without message'
+    subject, newline, body = text.partition('\n')
+    if len(subject) > MAX_SUBJECT:
+        subject = subject[:MAX_SUBJECT - 1] + '…'
+    text = subject + newline + body
+    if len(text.encode()) > MAX_MESSAGE:
+        text = text.encode()[:MAX_MESSAGE].decode('utf-8', 'ignore').rstrip() + '\n\n[message cut by localvm]'
+    return text
+
+
+def encoded(data: bytes) -> str:
+    return base64.b64encode(data).decode()
+
+
+def decoded(value, what: str = 'unrecognized export from the VM') -> bytes:
+    if not isinstance(value, str):
+        raise Refusal(what)
+    try:
+        return base64.b64decode(value, validate=True)
+    except ValueError:
+        raise Refusal(what) from None
+
+
+def exported(raw) -> dict:
+    """The VM's export, checked: the host keeps only bytes and commit ids from it."""
+    bad = 'unrecognized export from the VM'
+    if (not isinstance(raw, dict) or not COMMIT_ID.fullmatch(str(raw.get('head')))
+            or not isinstance(raw.get('commits'), list) or len(raw['commits']) > MAX_COMMITS
+            or not isinstance(raw.get('squashed'), str) or len(raw['squashed']) > 200):
+        raise Refusal(bad)
+    commits = []
+    for item in raw['commits']:
+        if not isinstance(item, dict) or not COMMIT_ID.fullmatch(str(item.get('id'))):
+            raise Refusal(bad)
+        commits.append({'id': item['id'], 'message': decoded(item.get('message')), 'patch': decoded(item.get('patch'))})
+    total = decoded(raw.get('total'))
+    if len(total) > MAX_PATCH:
+        raise Refusal('patch exceeds 32 MiB; inspect inside VM')
+    return {'total': total, 'uncommitted': decoded(raw.get('uncommitted')), 'commits': commits,
+            'squashed': raw['squashed']}
+
+
+def carried_authors(state: dict) -> dict[str, str]:
+    """The instance that made each commit carried in by a handoff; any other commit is this instance's."""
+    found: dict[str, str] = {}
+    for record in state.get('handoffs', []):
+        if record.get('carried'):
+            found.update(record.get('authors', {}))
+    return found
+
+
+def agent_of(state: dict, instance: str) -> str:
+    agents = {e['name']: e['agent'] for e in state.get('lineage', [])}
+    agents[state['name']] = state['agent']
+    return agents.get(instance, 'unknown')
+
+
+def entry(instance: str, agent: str, message: str, patch: bytes, vm_commit=None, tree=None, co_authors=()) -> dict:
+    return {'vm': vm_commit, 'tree': tree, 'instance': instance, 'agent': agent, 'message': message,
+            'co_authors': sorted(co_authors), 'patch': encoded(patch)}
+
+
+def save_series(directory: Path, state: dict, branches: dict) -> str:
+    """Save what apply will use, messages and authors included, under one digest."""
+    data = json.dumps({'version': 1, 'name': state['name'], 'branches': branches}, sort_keys=True).encode()
+    digest = hashlib.sha256(data).hexdigest()
+    out = directory / f'series-{digest[:16]}.json'
+    project.no_links(out)
+    out.write_bytes(data)
+    state['review'].update(series=out.name, series_sha256=digest)
+    return digest
+
+
+def co_author(agent: str) -> str:
+    return f'Co-authored-by: {agent} via localvm <{agent}@localvm.invalid>'
+
+
+def commit_message(item: dict, digest: str) -> str:
+    trailers = [f'Instance: {item["instance"]}', f'Reviewed: sha256:{digest}', *map(co_author, item['co_authors'])]
+    return item['message'] + '\n\n' + '\n'.join(trailers) + '\n'
+
+
+def series_document(series: dict, digest: str, extra=()) -> bytes:
+    """Every commit that apply will write, each with its message as committed, its files and its diff."""
+    commits = series['commits']
+    patches = [decoded(c['patch']) for c in commits]
+    count = len(commits)
+    table = []
+    for number, (item, patch) in enumerate(zip(commits, patches), 1):
+        found = rows(patch)
+        controls = ', control files' if control_paths(patch, extra) else ''
+        subject = item['message'].partition('\n')[0]
+        table.append(f'  {number}/{count}  {(item["vm"] or "uncommitted")[:11]}  {item["instance"]} ({item["agent"]})  '
+                     f'{subject}  +{sum(r[0] for r in found)} '
+                     f'-{sum(r[1] for r in found)}, {len(found)} file{"s" * (len(found) != 1)}{controls}')
+    total = decoded(series['total'])
+    parts = [(f'{count} commit{"s" * (count != 1)}, applied one by one:\n' + '\n'.join(table) + '\n'
+              f'files changed in total:\n{summary(total)}\n\n{warning(b"\n".join(patches), extra)}\n').encode()]
+    for number, (item, patch) in enumerate(zip(commits, patches), 1):
+        message = ''.join('    ' + line + '\n' for line in commit_message(item, digest).rstrip('\n').split('\n'))
+        controls = control_paths(patch, extra)
+        listed = (f'control files: {", ".join(json.dumps(p, ensure_ascii=True) for p in controls)}\n'
+                  if controls else '')
+        parts.append(f'\n=== commit {number}/{count}  {item["vm"] or "uncommitted changes"}  '
+                     f'{item["instance"]} ({item["agent"]})\nmessage:\n{message}files:\n{summary(patch)}\n'
+                     f'{listed}\n'.encode() + patch)
+    return b''.join(parts)
+
+
+def snapshot_commits(state: dict, data: dict) -> list[dict]:
+    """The VM's commits, then its uncommitted changes; none when the VM has no commit of its own."""
+    if not data['commits']:
+        return []
+    carried = carried_authors(state)
+    found = []
+    for item in data['commits']:
+        instance = carried.get(item['id'], state['name'])
+        found.append(entry(instance, agent_of(state, instance), clean_message(item['message']), item['patch'],
+                           item['id']))
+    if data['uncommitted']:
+        # Uncommitted files carried by a handoff are part of this last commit.
+        others = {r['from_agent'] for r in state.get('handoffs', [])
+                  if r.get('carried') and r.get('uncommitted_files')} - {state['agent']}
+        found.append(entry(state['name'], state['agent'], f'localvm: uncommitted work from {state["name"]}',
+                           data['uncommitted'], co_authors=others))
+    return found
+
+
+def review_snapshot(directory: Path, state: dict, extra=(), squash: bool = False) -> bytes:
+    data = ({'total': vm.diff(state), 'uncommitted': b'', 'commits': [], 'squashed': ''} if squash
+            else exported(vm.series(state)))
+    patch = data['total']
     digest = hashlib.sha256(patch).hexdigest()
     out = directory / ('changes-' + digest[:16] + '.patch')
     project.no_links(out)
@@ -137,17 +299,57 @@ def review_snapshot(directory: Path, state: dict, extra=()) -> bytes:
     state['review'] = {'patch': out.name, 'sha256': digest}
     if not patch:
         return f'localvm review {state["name"]} (snapshot)\nno code changes.'.encode()
+    commits = snapshot_commits(state, data)
+    series = {'start': state['source_commit'], 'tip': None, 'tree': None, 'total': encoded(patch),
+              'squashed': data['squashed'], 'commits': commits}
+    series_digest = save_series(directory, state, {'HEAD': series})
     # A handed-over instance starts from the same import: this review covers its predecessors' work too.
     lineage = ''.join(f'handed over from {r["from"]} ({r["from_agent"]}): {r["files"]} '
                       f'file{"s" * (r["files"] != 1)} carried ({directory / r["dir"] / "carried.diff"})\n'
                       for r in state.get('handoffs', []) if r.get('carried'))
-    return (f'localvm review {state["name"]} (snapshot)\n'
+    head = (f'localvm review {state["name"]} (snapshot)\n'
             f'imported commit: {state["source_commit"]}\n{lineage}'
-            f'patch: {out}\n'
-            f'files:\n{summary(patch)}\n\n{warning(patch, extra)}\n\n').encode() + patch
+            f'patch: {out}\n')
+    if commits:
+        return head.encode() + series_document(series, series_digest, extra)
+    note = f'history not kept ({data["squashed"]}): apply makes one commit\n' if data['squashed'] else ''
+    return (head + note + f'files:\n{summary(patch)}\n\n{warning(patch, extra)}\n\n').encode() + patch
 
 
-def review_clone(state: dict, extra=()) -> bytes:
+def message_of(repo: Path, commit: str) -> bytes:
+    raw = git(repo, 'cat-file', 'commit', commit)
+    return raw.split(b'\n\n', 1)[1] if b'\n\n' in raw else b''
+
+
+def clone_series(repo: Path, state: dict, branch: str, tip: str, squash: bool) -> dict:
+    """The new commits of a VM branch, following first parents from its tip to the first known commit."""
+    new = git(repo, 'rev-list', '--first-parent', tip, *clone.exclusions(state)).decode().split()
+    parents = git(repo, 'rev-list', '--parents', '-n', '1', new[-1]).decode().split()[1:]
+    if not parents:
+        raise Refusal(f'the VM branch {json.dumps(branch, ensure_ascii=True)} does not start from this '
+                      f'repository\'s history; ask the agent to rebase it on {state["branch"]}, then review again')
+    start = parents[0]
+    tree = git(repo, 'rev-parse', tip + '^{tree}').decode().strip()
+    total = git(repo, *clone.SAFE, 'diff', *clone.DIFF, '--binary', start, tip)
+    reason, commits, size, parent = '', [], 0, start
+    carried = carried_authors(state)
+    if len(new) > MAX_COMMITS:
+        reason = f'more than {MAX_COMMITS} commits'
+    for commit in ([] if squash or reason else reversed(new)):
+        patch = git(repo, *clone.SAFE, 'diff', *clone.DIFF, '--binary', parent, commit)
+        size += len(patch)
+        if size > MAX_PATCHES:
+            reason, commits = 'the commits exceed 32 MiB of changes', []
+            break
+        instance = carried.get(commit, state['name'])
+        commits.append(entry(instance, agent_of(state, instance), clean_message(message_of(repo, commit)), patch,
+                             commit, git(repo, 'rev-parse', commit + '^{tree}').decode().strip()))
+        parent = commit
+    return {'start': start, 'tip': tip, 'tree': tree, 'total': encoded(total), 'squashed': reason,
+            'commits': commits}
+
+
+def review_clone(directory: Path, state: dict, extra=(), squash: bool = False) -> bytes:
     repo = Path(state['repo'])
     clone.fetch(repo, state['name'])
     work = clone.new_work(repo, state)
@@ -156,23 +358,30 @@ def review_clone(state: dict, extra=()) -> bytes:
     pending = ('' if not uncommitted else
                'WARNING: the VM has uncommitted changes. They are NOT part of this review.\n'
                'Ask the agent to commit them, then review again.\n')
+    state['review'] = {'branches': work, 'uncommitted': uncommitted}
     if not work:
         document = f'localvm review {state["name"]} (clone)\n{pending}no new commits to apply.'.encode()
-        state['review'] = {'branches': work, 'sha256': hashlib.sha256(document).hexdigest(),
-                           'uncommitted': uncommitted}
+        state['review']['sha256'] = hashlib.sha256(document).hexdigest()
         return document
+    series = {branch: clone_series(repo, state, branch, commit, squash) for branch, commit in sorted(work.items())}
+    digest = save_series(directory, state, series)
     parts = [f'localvm review {state["name"]} (clone)\n{pending}'
              f'base: {state["branch"]} at {state["base"]}\n'
              f'branches with new commits: {", ".join(work) or "none"}\n'.encode()]
     for branch, commit in sorted(work.items()):
-        changes = clone.diff(repo, state, commit)
-        parts.append(f'\n=== branch {branch} at {commit}\ncommits:\n'.encode()
-                     + clone.log(repo, state, commit)
+        item = series[branch]
+        parts.append(f'\n=== branch {branch} at {commit}, from {item["start"]}\n'.encode())
+        if item['commits']:
+            parts.append(series_document(item, digest, extra))
+            continue
+        changes = decoded(item['total'])
+        note = (f'history not kept ({item["squashed"]}): apply makes one commit\n' if item['squashed']
+                else 'apply makes one commit\n')
+        parts.append(b'commits:\n' + clone.log(repo, state, commit) + note.encode()
                      + (f'files:\n{summary(changes)}\n\n{warning(changes, extra)}\n\n'.encode() + changes
                         if changes else b'no file changes in this branch.\n'))
     document = b''.join(parts)
-    state['review'] = {'branches': work, 'sha256': hashlib.sha256(document).hexdigest(),
-                       'uncommitted': uncommitted}
+    state['review']['sha256'] = hashlib.sha256(document).hexdigest()
     return document
 
 
@@ -265,104 +474,179 @@ def set_branch(repo: Path, target: str, commit: str, replace: bool) -> str:
             else f'created branch {target} at {commit[:12]}')
 
 
-def apply_snapshot(directory: Path, state: dict, allow_controls: bool, replace: bool, extra=()) -> str:
-    """Commit the reviewed patch on the imported commit, in a private index: the working tree,
+class NotApplied(Refusal):
+    def __init__(self, number: int):
+        super().__init__(f'patch {number} does not apply')
+        self.number = number
+
+
+def replay(repo: Path, directory: Path, start: str, patches: list[bytes]) -> list[str]:
+    """The tree after each patch, applied in turn to start in a private index: the working tree,
     the index and HEAD of the repository are never touched."""
-    repo = Path(state['repo'])
-    patch = reviewed_patch(directory, state)
-    if not patch:
-        raise Refusal('the last review found no changes; nothing to apply')
-    committer = operator_identity(repo)
-    # The VM never saw these tracked files, so a change at their path cannot be merged
-    # onto the imported commit: the agent wrote a file the commit already has.
-    hidden = sorted({header_name(line)[0] for line in patch.split(b'\n') if line.startswith(b'diff --git ')}
-                    & set(state.get('excluded', [])))
-    if hidden:
-        raise Refusal('the reviewed patch writes paths that the imported commit has but the VM never saw: '
-                      + ', '.join(json.dumps(h, ensure_ascii=True) for h in hidden)
-                      + f'; copy those changes by hand from {directory / state["review"]["patch"]}')
-    # Refusals that ask nothing come first, so no typed answer is followed by one: the tree is built
-    # in a private index before the questions, and only the branch is written after them.
-    base = state['source_commit']
     index = directory / 'apply.index'
     project.no_links(index)
     index.unlink(missing_ok=True)
     private = {'GIT_INDEX_FILE': str(index)}
+    trees = []
     try:
-        git(repo, 'read-tree', base, env=private)
-        # The verified bytes go through stdin, so the file cannot change between check and use.
-        try:
-            git(repo, 'apply', '--cached', '-', env=private, input=patch)
-        except Refusal:
-            raise Refusal('the reviewed patch does not apply to the imported commit (an export-subst or '
-                          f'export-ignore file?); read {directory / state["review"]["patch"]}') from None
-        tree = git(repo, 'write-tree', env=private).decode().strip()
+        git(repo, 'read-tree', start, env=private)
+        for number, patch in enumerate(patches, 1):
+            if patch:
+                # The verified bytes go through stdin, so a file cannot change between check and use.
+                # --whitespace=nowarn: a repository's apply.whitespace=fix would change the reviewed lines.
+                try:
+                    git(repo, 'apply', '--cached', '--whitespace=nowarn', '-', env=private, input=patch)
+                except Refusal:
+                    raise NotApplied(number) from None
+            trees.append(git(repo, 'write-tree', env=private).decode().strip())
     finally:
         index.unlink(missing_ok=True)
-    target, replace = target_branch(repo, state, replace)
-    check_controls(patch, allow_controls, extra)
-    # The agent wrote the change and the operator reviewed and accepted it: Git's
-    # author/committer pair says exactly that. No signing program runs on the host.
-    identity = {'GIT_AUTHOR_NAME': f'{state["agent"]} via localvm',
-                'GIT_AUTHOR_EMAIL': f'{state["agent"]}@localvm.invalid', **committer}
-    details = f'Instance: {state["name"]}\nReviewed patch: sha256:{state["review"]["sha256"]}'
+    return trees
+
+
+def load_series(directory: Path, state: dict) -> dict:
+    review = state['review']
+    name = review.get('series', '')
+    if not re.fullmatch(r'series-[0-9a-f]{16}\.json', name):
+        raise Refusal(f'this review predates the saved commits; run localvm review {state["name"]} again')
+    path = directory / name
+    project.no_links(path)
+    data = path.read_bytes() if path.is_file() else b''
+    if hashlib.sha256(data).hexdigest() != review.get('series_sha256'):
+        raise Refusal('the reviewed commits changed on disk; run localvm review again')
+    return json.loads(data)
+
+
+def squash_message(state: dict, series_digest: str) -> list[str]:
+    """The -m arguments of a single commit for the whole review."""
+    reviewed = (f'Reviewed patch: sha256:{state["review"]["sha256"]}' if state['mode'] == 'snapshot'
+                else f'Reviewed: sha256:{series_digest}')
+    details = f'Instance: {state["name"]}\n{reviewed}'
     lineage = [e for e in state.get('lineage', []) if e['name'] != state['name']]
     if lineage:
         details += '\nHanded over from: ' + ', '.join(f'{e["name"]} ({e["agent"]})' for e in lineage)
     others = sorted({e['agent'] for e in lineage} - {state['agent']})
-    trailers = '\n'.join(f'Co-authored-by: {a} via localvm <{a}@localvm.invalid>' for a in others)
-    commit = git(repo, 'commit-tree', '--no-gpg-sign', '-p', base,
-                 '-m', f'localvm: reviewed work from {state["name"]}', '-m', details,
-                 *(['-m', trailers] if trailers else []), tree, env=identity).decode().strip()
-    done = set_branch(repo, target, commit, replace)
-    return (f'{done}: the reviewed patch on the imported commit {base[:12]}.\n'
-            'Your working tree, index and HEAD are unchanged.')
+    trailers = '\n'.join(map(co_author, others))
+    return ['-m', f'localvm: reviewed work from {state["name"]}', '-m', details, *(['-m', trailers] if trailers else [])]
 
 
-def apply_clone(state: dict, allow_controls: bool, ref: str, replace: bool, extra=()) -> str:
+def apply_series(directory: Path, state: dict, key: str, allow_controls: bool, replace: bool, extra,
+                 squash: bool) -> tuple[str, str, int]:
+    """Write the reviewed commits, or one commit for all of them, on the commit the review started from.
+    Returns the branch line, that commit and the number of commits written."""
     repo = Path(state['repo'])
-    work = state['review']['branches']
-    if not work:
-        raise Refusal('the last review found no new commits; nothing to apply')
-    if ref and ref not in work:
-        raise Refusal('not a reviewed branch; reviewed: ' + ', '.join(sorted(work)))
-    if not ref and len(work) > 1:
-        raise Refusal('several branches carry new commits: ' + ', '.join(sorted(work)) + '; pass --ref BRANCH')
-    branch = ref or next(iter(work))
-    commit = work[branch]
+    series = load_series(directory, state)['branches'].get(key)
+    if not series:
+        raise Refusal(f'the saved review has nothing for {key}; run localvm review again')
+    start = state['source_commit'] if state['mode'] == 'snapshot' else series['start']
+    total = decoded(series['total'], 'invalid saved review')
+    commits = [] if squash else series['commits']
+    patches = [decoded(c['patch'], 'invalid saved review') for c in commits] or [total]
+    committer = operator_identity(repo)
+    if state['mode'] == 'snapshot':
+        # The VM never saw these tracked files, so a change at their path cannot be merged
+        # onto the imported commit: the agent wrote a file the commit already has.
+        touched = {header_name(line)[0] for p in patches for line in p.split(b'\n') if line.startswith(b'diff --git ')}
+        hidden = sorted(touched & set(state.get('excluded', [])))
+        if hidden:
+            names = ', '.join(json.dumps(h, ensure_ascii=True) for h in hidden)
+            in_total = {header_name(line)[0] for line in total.split(b'\n') if line.startswith(b'diff --git ')}
+            hint = ('; or apply --squash: the final changes do not touch them' if commits and not in_total & set(hidden)
+                    else '')
+            raise Refusal('the reviewed patch writes paths that the imported commit has but the VM never saw: '
+                          f'{names}; copy those changes by hand from {directory / state["review"]["patch"]}{hint}')
+    # Refusals that ask nothing come first, so no typed answer is followed by one: the trees are built
+    # in a private index before the questions, and only the branch is written after them.
     try:
-        git(repo, 'cat-file', '-e', commit + '^{commit}')
-    except Refusal:
-        raise Refusal('the reviewed commit is missing from the repository; run localvm review again') from None
+        trees = replay(repo, directory, start, patches)
+    except NotApplied as failed:
+        where = f'commit {failed.number} of the review' if commits else 'the reviewed patch'
+        if state['mode'] == 'snapshot':
+            raise Refusal(f'{where} does not apply to the imported commit (an export-subst or export-ignore '
+                          f'file?); read {directory / state["review"]["patch"]}') from None
+        raise Refusal(f'{where} does not apply to {start[:12]}; run localvm review again') from None
+    if commits and replay(repo, directory, start, [total])[-1] != trees[-1]:
+        raise Refusal('the reviewed commits do not add up to the reviewed changes; run localvm review again')
+    # Clone mode: each replayed commit must have exactly the files of the VM commit it stands for.
+    pairs = zip([c['tree'] for c in commits], trees) if commits else [(series['tree'], trees[-1])]
+    if any(expected and expected != built for expected, built in pairs):
+        raise Refusal("replaying the reviewed changes does not give the VM's files; run localvm review again")
     target, replace = target_branch(repo, state, replace)
-    check_controls(clone.diff(repo, state, commit), allow_controls, extra)
-    done = set_branch(repo, target, commit, replace)
-    return (f'{done}: the reviewed tip of the VM branch {branch}.\n'
-            'Your working tree, index and HEAD are unchanged.')
+    check_controls(b'\n'.join(patches), allow_controls, extra)
+    digest = state['review']['series_sha256']
+    # The agent wrote the change and the operator reviewed and accepted it: Git's
+    # author/committer pair says exactly that. No signing program runs on the host.
+    parent = start
+    for item, tree in zip(commits, trees):
+        identity = {'GIT_AUTHOR_NAME': f'{item["agent"]} via localvm',
+                    'GIT_AUTHOR_EMAIL': f'{item["agent"]}@localvm.invalid', **committer}
+        parent = git(repo, 'commit-tree', '--no-gpg-sign', '-p', parent, '-F', '-', tree, env=identity,
+                     input=commit_message(item, digest).encode()).decode().strip()
+    if not commits:
+        identity = {'GIT_AUTHOR_NAME': f'{state["agent"]} via localvm',
+                    'GIT_AUTHOR_EMAIL': f'{state["agent"]}@localvm.invalid', **committer}
+        parent = git(repo, 'commit-tree', '--no-gpg-sign', '-p', start, *squash_message(state, digest), trees[-1],
+                     env=identity).decode().strip()
+    return set_branch(repo, target, parent, replace), start, len(commits)
 
 
-def apply(directory: Path, state: dict, allow_controls: bool, ref: str, replace: bool = False, extra=()) -> str:
-    """Create the branch localvm/<name> from exactly the last review, in both modes."""
+def written(count: int) -> str:
+    return f'{count} reviewed commit{"s" * (count != 1)}' if count else 'the reviewed work as one commit'
+
+
+def apply(directory: Path, state: dict, allow_controls: bool, ref: str, replace: bool = False, extra=(),
+          squash: bool = False) -> str:
+    """Create the branch localvm/<name> from exactly the last review, in both modes, and record it."""
     if state['mode'] == 'snapshot':
         if ref:
             raise Refusal('--ref is only for clone mode')
-        return apply_snapshot(directory, state, allow_controls, replace, extra)
-    return apply_clone(state, allow_controls, ref, replace, extra)
+        if not reviewed_patch(directory, state):
+            raise Refusal('the last review found no changes; nothing to apply')
+        done, start, count = apply_series(directory, state, 'HEAD', allow_controls, replace, extra, squash)
+        marker = state['review']['sha256']
+        line = (f'{done}: {written(count)} on the imported commit {start[:12]}.' if count
+                else f'{done}: the reviewed patch on the imported commit {start[:12]}.')
+    else:
+        work = state['review']['branches']
+        if not work:
+            raise Refusal('the last review found no new commits; nothing to apply')
+        if ref and ref not in work:
+            raise Refusal('not a reviewed branch; reviewed: ' + ', '.join(sorted(work)))
+        if not ref and len(work) > 1:
+            raise Refusal('several branches carry new commits: ' + ', '.join(sorted(work)) + '; pass --ref BRANCH')
+        branch = ref or next(iter(work))
+        done, start, count = apply_series(directory, state, branch, allow_controls, replace, extra, squash)
+        # applied() compares the VM commit that was reviewed, not the commits written here.
+        marker = work[branch]
+        line = f'{done}: {written(count)} of the VM branch {branch}, on {start[:12]}.'
+    state['applied'] = {'branch': f'localvm/{state["name"]}', 'commit': marker}
+    return line + '\nYour working tree, index and HEAD are unchanged.'
+
+
+def contains(repo: Path, ancestor: str, commit: str) -> bool:
+    try:
+        git(repo, 'merge-base', '--is-ancestor', ancestor, commit)
+    except Refusal:
+        return False
+    return True
 
 
 def tidy(state: dict) -> list[str]:
     """After destroy: delete the refs this instance left in the repository once nothing is lost.
 
-    localvm/<name> and refs/sandboxes/<name>/* (fetched by sbx, kept by sbx rm) go once another
-    local branch contains their commit: a detached HEAD does not keep a commit alive. Each
-    deletion names the expected old value, so a ref that moved meanwhile is kept."""
+    localvm/<name> goes once another local branch contains it: a detached HEAD does not keep a commit
+    alive. refs/sandboxes/<name>/* (fetched by sbx, kept by sbx rm) go once a local branch contains
+    their commit, or once the commits they hold were applied, as new commits, on a branch that was then
+    merged. Each deletion names the expected old value, so a ref that moved meanwhile is kept."""
     repo, name = Path(state['repo']), state['name']
     lines = []
     target = f'localvm/{name}'
     tip = branch_tip(repo, target)
+    merged = False
     if tip:
         holders = set(git(repo, 'for-each-ref', '--format=%(refname)', '--contains', tip, 'refs/heads/')
                       .decode().split()) - {f'refs/heads/{target}'}
+        merged = bool(holders)
         if checked_out(repo, target):
             lines.append(f'kept branch {target}: a worktree has it checked out')
         elif holders:
@@ -372,14 +656,16 @@ def tidy(state: dict) -> list[str]:
         else:
             lines.append(f'kept branch {target}: no other local branch contains it; '
                          f'git merge {target}, then git branch -d {target}')
+    applied_tip = (state.get('applied') or {}).get('commit', '') if merged and state['mode'] == 'clone' else ''
     listing = git(repo, 'for-each-ref', '--format=%(objectname) %(refname)', f'refs/sandboxes/{name}/').decode()
     # Not splitlines(): ref names may contain U+2028 or U+0085, never a newline.
     for line in filter(None, listing.split('\n')):
         commit, ref = line.split(' ', 1)
-        if git(repo, 'for-each-ref', '--contains', commit, '--count=1', 'refs/heads/'):
+        if (git(repo, 'for-each-ref', '--contains', commit, '--count=1', 'refs/heads/')
+                or (applied_tip and contains(repo, commit, applied_tip))):
             git(repo, 'update-ref', '-d', ref, commit)
         else:
             lines.append(f'kept {ref}: no local branch contains it; git branch NAME {ref}')
     if listing and not any(line.startswith('kept refs/') for line in lines):
-        lines.append(f'deleted refs/sandboxes/{name}/: every commit is on a local branch')
+        lines.append(f'deleted refs/sandboxes/{name}/: every commit is on a local branch or was applied and merged')
     return lines

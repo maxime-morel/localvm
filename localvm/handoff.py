@@ -121,7 +121,9 @@ def inspect(source, remote) -> dict:
             or type(facts.get('commits')) is not int or facts['commits'] < 0
             or not isinstance(facts.get('other_branches'), list)
             or not all(isinstance(b, str) for b in facts['other_branches'])
-            or type(facts.get('stash')) is not bool):
+            or type(facts.get('stash')) is not bool
+            or not isinstance(facts.get('ids'), list) or len(facts['ids']) > 10000
+            or not all(COMMIT.fullmatch(str(i)) for i in facts['ids'])):
         raise Refusal('unrecognized handoff report from the source VM (or an unsupported branch name)')
     return facts
 
@@ -134,6 +136,13 @@ def unique(entries: list[dict]) -> list[dict]:
 def lineage_of(source: dict) -> list[dict]:
     """The source's lineage plus the source itself."""
     return unique([*source.get('lineage', []), {'name': source['name'], 'agent': source['agent']}])
+
+
+def authors(source: dict, ids: list[str]) -> dict[str, str]:
+    """The instance that made each commit of the source: what it received keeps its author, and the rest
+    is the source's own. Reported by the source VM: it names authors, and grants nothing."""
+    received = review.carried_authors(source)
+    return {i: received.get(i, source['name']) for i in ids}
 
 
 def changed_paths(before: bytes, after: bytes) -> list[str]:
@@ -177,7 +186,8 @@ def read(config, directory, state, source_dir, source, new: bool) -> dict:
               'patch_sha256': write_private(folder / 'uncommitted.patch', uncommitted),
               'head': facts['head'], 'branch': facts['branch'], 'commits': facts['commits'],
               'files': len(files_of(carried)), 'uncommitted_files': len(files_of(uncommitted)),
-              'other_branches': facts['other_branches'], 'lineage': lineage_of(source), 'carried': False}
+              'other_branches': facts['other_branches'], 'lineage': lineage_of(source), 'carried': False,
+              'authors': authors(source, facts['ids'])}
     where = f'on branch {facts["branch"]}' if facts['branch'] else 'on a detached HEAD'
     print(f'Carried over: {plural(facts["commits"], "commit")} {where}, '
           f'{plural(record["uncommitted_files"], "uncommitted file")}.')

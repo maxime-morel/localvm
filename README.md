@@ -66,7 +66,7 @@ The reasoning, the tests and what went wrong along the way are in the
 </p>
 
 In snapshot mode, `git archive` copies one commit to `/home/agent/workspace`, where the VM starts
-its own Git history, and the patch is the diff against that commit. In clone mode, sbx mounts the
+its own Git history, and what comes back is the agent's commits and uncommitted changes since that commit. In clone mode, sbx mounts the
 repository read-only at `/run/sandbox/source`; the agent commits in a private clone at the same path
 as on the host, and localvm fetches the remote `sandbox-<name>`. localvm drives the VM with
 `sbx exec`, `sbx cp` and `sbx run`, and the service's single port is published on
@@ -85,8 +85,9 @@ folder read-write. Each project picks one of two modes with the `mode` key.
   config. It refuses submodules, symlinks, files over 16 MiB and recognizable secrets. Agent, editor
   and credential folders (`.claude`, `.codex`, `.ssh`, `.env*`, `.mcp.json`…) are left out even if
   tracked (`localvm/snapshot.py`).
-- What comes back is a patch, built in the VM from a disposable Git database that ignores the
-  guest's Git config, hooks, filters and replace refs.
+- What comes back is the agent's commits, each as a patch with its message, then its uncommitted
+  changes, built in the VM from a disposable Git database that ignores the guest's Git config, hooks,
+  filters and replace refs.
 - Protects: everything on the host, including untracked and ignored files (`.env`). Costs: the
   agent sees one commit, no history.
 
@@ -213,8 +214,8 @@ the project's only active instance:
                         [--text-terminal|--fullscreen]
   handoff [TARGET] [AGENT] --from SOURCE
                         [--note none|generate] [--send] [--model M] [--effort E] [--port PORT]
-  review [NAME]         [--no-pager]
-  apply [NAME]          [--allow-control-files] [--ref BRANCH] [--replace]
+  review [NAME]         [--no-pager] [--squash]
+  apply [NAME]          [--allow-control-files] [--ref BRANCH] [--replace] [--squash]
   destroy [NAME]        [--confirm NAME]
   status [NAME]         [--json]
   shell [NAME]
@@ -373,7 +374,7 @@ Unknown keys are refused.
 | `network` | Exact `host:port` destinations your build and tests need (registries, package mirrors). No wildcard, CIDR or URL. |
 | `network_mode` | Optional: `"restricted"` (default) or `"open"`. Open allows outbound TCP to all destinations for this instance; its `network` list is retained but does not restrict egress. |
 | `network_udp` | Optional boolean, default `false`. Only permitted with `network_mode: "open"`. Requests a scoped UDP allow rule too; both sbx experimental settings must already be enabled by the operator. |
-| `review` | Optional. `{"control_paths": [...]}`: up to 64 extra control paths, no wildcard (`*?[]{}!\`), no duplicates (compared case-insensitively). A name without `/` is a file name matched at any depth (`deploy.sh`). A path ending in `/` is a folder matched from the repository root (`scripts/`, `tools/ci/`). They only extend the [built-in list](docs/control-files.md); nothing can be removed from it. |
+| `review` | Optional. `"squash": true` makes `review` and `apply` write one commit per review by default (see [Review and apply](#review-and-apply)). `"control_paths": [...]`: up to 64 extra control paths, no wildcard (`*?[]{}!\`), no duplicates (compared case-insensitively). A name without `/` is a file name matched at any depth (`deploy.sh`). A path ending in `/` is a folder matched from the repository root (`scripts/`, `tools/ci/`). They only extend the [built-in list](docs/control-files.md); nothing can be removed from it. |
 | `adapter` | Optional. `kind: "commands"` and four argv arrays: `build`, `test`, `serve`, `health`. No shell is involved. They run in the VM's working directory: `/home/agent/workspace` (snapshot) or the repository path (clone). Without it, `create` skips the guest engine check and `engine`, `build`, `test`, `serve` and `health` are refused. |
 
 `examples/demo-config.json` holds the demo's adapter and network: a Compose service `app` on port
@@ -446,12 +447,33 @@ will correctly refuse them. localvm never resets global policy to make a profile
 
 ## Review and apply
 
-`review [NAME]` takes a fresh snapshot of the VM's work. It prints a summary (files, and in clone mode
-the commits per branch), the control-file warning and the diff, in `less -R -X -F` (the text stays on
-screen, and a short review is printed directly), or as plain text with `--no-pager` or without a
-terminal. Every terminal control coming from the VM is escaped before display, and `less` runs with
-`LESSSECURE=1`. The digest of what was shown is recorded. On a terminal, `review` then asks
-`apply now? [y/N]` and runs the same `apply`, control-file question included, under the same lock.
+`review [NAME]` takes a fresh snapshot of the VM's work and shows **each commit that `apply` will
+write**: a table of the commits (instance, agent, subject, size, control files), the files changed in
+total, the control-file warning for every commit, then each commit with its message exactly as it will
+be committed, its files and its diff. A commit can add a file that a later commit removes: the total
+diff hides it, the history would keep it, so each commit is shown and checked. In `less`, `/===` jumps
+from commit to commit. The review is shown in `less -R -X -F` (the text stays on screen, and a short
+review is printed directly), or as plain text with `--no-pager` or without a terminal. Every terminal
+control coming from the VM is escaped before display, and `less` runs with `LESSSECURE=1`. What `apply`
+will use is saved with its digest. On a terminal, `review` then asks `apply now? [y/N]` and runs the
+same `apply`, control-file question included, under the same lock.
+
+`review --squash` shows only the total diff, and `apply` then makes one commit for the whole review.
+`"review": {"squash": true}` in the project configuration makes it the default. A review falls back to
+one commit, and says why, when the VM history does not start from the import (snapshot), has more than
+100 commits, or more than 32 MiB of changes in its commits.
+
+What the history keeps of the VM's:
+
+- Merges are followed on their first parent: a merge becomes one commit whose diff is against its first
+  parent, so the merged branch's own commits are shown inside it and do not enter your history.
+- Messages are cleaned: control and Unicode format characters removed, the subject cut at 200
+  characters and the message at 8 KiB. Lines such as `Signed-off-by:` or `Co-authored-by:` are
+  removed: the agent cannot certify or credit anyone in your history. localvm adds
+  `Instance: <name>` and `Reviewed: sha256:<digest>`.
+- The VM's author names are ignored: each commit is authored `<agent> via localvm
+  <agent@localvm.invalid>` by the agent of the instance that made it (see
+  [Hand over](#hand-over-to-another-agent)), and you are the committer.
 
 When a snapshot has no code changes, review records the empty patch but prints only:
 
@@ -466,9 +488,12 @@ A clone with no new commits gets an equally short result; pending uncommitted ch
 their warning and a next step to commit or discard them. New commits are kept visible even if their
 file diff is empty.
 
-- **snapshot**: the patch against the imported commit, saved as `changes-<digest>.patch` in the state.
+- **snapshot**: the commits of the VM's `HEAD` since the import, then its uncommitted changes as a last
+  commit, `localvm: uncommitted work from <name>`. Without any VM commit, this is one commit,
+  `localvm: reviewed work from <name>`. The total patch against the imported commit is also saved as
+  `changes-<digest>.patch` in the state.
 - **clone**: `git fetch sandbox-<name>`, then every branch with commits that are neither the base nor
-  a branch the VM was cloned with. localvm first checks that the remote is exactly the one sbx writes
+  a branch the VM was cloned with; each branch from the last commit it shares with them. localvm first checks that the remote is exactly the one sbx writes
   (URL, refspecs, and an upload-pack that runs `sbx upload-pack` through the sandboxd socket); its
   command runs on the host. When the VM has uncommitted changes, the review header says that they are
   not part of it: ask the agent to commit them, then review again.
@@ -484,17 +509,23 @@ bits…) unless you pass `--allow-control-files`, or type `yes` on a terminal. T
 guarantee: read every line. The list is the same for `review` and `apply`, and `localvm config` shows
 the project's extra paths. Then merge it: `git merge localvm/<name>`.
 
-- **snapshot**: the reviewed patch is applied with `git apply --cached` to a private index in the
-  state folder, filled from the imported commit, and committed on top of that commit with
-  `git commit-tree`. The author is `<agent> via localvm <agent@localvm.invalid>`, the committer is
-  your Git identity (refused, with the command to set it, when `user.name` or `user.email` is unset),
-  and the message names the instance and the reviewed patch digest. The commit is not signed; no
-  signing program runs. If your branch moved since the imported commit, `git merge` merges as usual.
-  A patch that writes a path the imported commit has but the VM never saw (a tracked `.env.example`
-  left out of the import, an `export-ignore` file) is refused with the patch path: copy that change by
-  hand.
-- **clone**: the branch points at the reviewed commit of the VM. When several branches carry new
-  commits, pick one with `--ref BRANCH`.
+In both modes, `apply` replays each reviewed patch in turn with `git apply --cached` on a private index
+in the state folder, then writes the commits with `git commit-tree`. The committer is your Git identity
+(refused, with the command to set it, when `user.name` or `user.email` is unset). The commits are not
+signed; no signing program runs. The repository's `apply.whitespace` setting is not used: the lines
+are applied as reviewed. Before any question, the commits must add up to the reviewed total. `--squash`
+writes one commit for the whole review, even after a review per commit; the control-file check then
+covers the total only, since no intermediate commit enters your history.
+
+- **snapshot**: on top of the imported commit. If your branch moved since then, `git merge` merges as
+  usual. No VM Git object enters your repository. A patch that writes a path the imported commit has
+  but the VM never saw (a tracked `.env.example` left out of the import, an `export-ignore` file) is
+  refused with the patch path: copy that change by hand, or `apply --squash` when only an intermediate
+  commit touches it.
+- **clone**: on top of the commit where the VM branch left your history, and each new commit must have
+  exactly the files of the VM commit it replays. The commits on `localvm/<name>` are new ones, not the
+  VM's: `refs/sandboxes/<name>/*` keep the VM's. When several branches carry new commits, pick one
+  with `--ref BRANCH`.
 
 ### Control files
 
@@ -525,7 +556,8 @@ does not make its work inspectable on the host.
 
 After the VM is removed, `destroy` tidies the repository and says what it did. It deletes
 `localvm/<name>` once another local branch contains it (merge first, then destroy), unless a worktree
-has it checked out, and each `refs/sandboxes/<name>/*` ref whose commit a local branch contains. A
+has it checked out, and each `refs/sandboxes/<name>/*` ref whose commit a local branch contains, or
+whose commits were applied, as new commits, on a `localvm/<name>` that was then merged. A
 detached `HEAD` does not count: it keeps nothing alive. Every other ref is kept and named, with the
 command to keep it as a branch. A ref that moved meanwhile is never deleted.
 
@@ -579,8 +611,12 @@ and its context says where the previous state is.
 
 **Review, apply and destroy.** The target starts from the same import as the source, so its review
 covers the work of every agent since your original commit, with every control-file warning, and names
-the instance the work came from. `apply` still makes one commit; its message lists the earlier
-instances (`Handed over from: …`) and adds a `Co-authored-by` trailer for each other agent. The source
+the instance the work came from. Each commit keeps the instance that made it, through returns and
+further handoffs: `handoff` records which instance made each commit it carries, and `apply` authors
+each commit with that instance's agent and names it in `Instance:`. The last commit, the uncommitted
+work, is the target's, with a `Co-authored-by` trailer for the agents whose uncommitted files were
+carried into it. With `--squash`, the single commit lists the earlier instances
+(`Handed over from: …`) and adds a `Co-authored-by` trailer for each other agent. The source
 may then be destroyed without its own review, as long as its work is still exactly what was carried.
 `status` and `list` show the link on both sides.
 

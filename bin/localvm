@@ -41,8 +41,8 @@ the project's only active instance:
                         [--text-terminal|--fullscreen]
   handoff [TARGET] [AGENT] --from SOURCE
                         [--note none|generate] [--send] [--model M] [--effort E] [--port PORT]
-  review [NAME]         [--no-pager]
-  apply [NAME]          [--allow-control-files] [--ref BRANCH] [--replace]
+  review [NAME]         [--no-pager] [--squash]
+  apply [NAME]          [--allow-control-files] [--ref BRANCH] [--replace] [--squash]
   destroy [NAME]        [--confirm NAME]
   status [NAME]         [--json]
   shell [NAME]
@@ -200,28 +200,32 @@ Example: localvm handoff codex --from t1
 HELP
         ;;
         review) cat <<'HELP'
-localvm review [NAME] [--no-pager]
+localvm review [NAME] [--no-pager] [--squash]
 
-Take a fresh copy of the VM's work and show it: files, commits (clone mode),
-the control-file warning and the diff, in less, or as plain text. On a terminal
-it then asks whether to apply it.
+Take a fresh copy of the VM's work and show it: each commit with its message
+and diff, the files, the control-file warning, in less, or as plain text. On a
+terminal it then asks whether to apply it.
 
   --no-pager   print the review instead of paging it
+  --squash     show only the total diff; apply then makes one commit
+               (the default when the project sets "review": {"squash": true})
 
 Example: localvm review t1
 HELP
         ;;
         apply) cat <<'HELP'
-localvm apply [NAME] [--allow-control-files] [--ref BRANCH] [--replace]
+localvm apply [NAME] [--allow-control-files] [--ref BRANCH] [--replace] [--squash]
 
 Create the branch localvm/<name> from exactly the last review, without touching
-your working tree, index or HEAD. Then merge it yourself. Control files are
+your working tree, index or HEAD: one commit per reviewed commit, authored by
+the agent that made it, with you as committer. Then merge it yourself. Control files are
 refused without --allow-control-files, and an existing localvm/<name> branch
 without --replace; on a terminal you may type yes instead of either.
 
   --allow-control-files   accept reviewed changes to hooks, CI, build or agent files
   --ref BRANCH            clone mode: the VM branch to apply when several have commits
   --replace               move an existing localvm/<name> branch to this review
+  --squash                one commit for the whole review
 
 Example: localvm apply t1, then git merge localvm/<namespace>-t1
 HELP
@@ -399,8 +403,8 @@ _localvm() {
             if ! $provider_selected; then words="codex claude $words"; fi;;
         prepare) words='--agent --commit --port --committed-only';;
         status) words='--json';;
-        review) words='--no-pager';;
-        apply) words='--allow-control-files --ref --replace';;
+        review) words='--no-pager --squash';;
+        apply) words='--allow-control-files --ref --replace --squash';;
         destroy) words='--confirm';;
         completion) words='bash';;
         copy) mapfile -t COMPREPLY < <(compgen -f -- "$cur"); return;;
@@ -464,7 +468,7 @@ main() {
         [prepare]='--agent --commit --port --committed-only'
         [agent]='--agent --commit --port --committed-only --prompt --resume --model --effort --text-terminal --fullscreen'
         [handoff]='--from --agent --note --send --model --effort --port'
-        [review]='--no-pager' [apply]='--allow-control-files --ref --replace' [destroy]='--confirm')
+        [review]='--no-pager --squash' [apply]='--allow-control-files --ref --replace --squash' [destroy]='--confirm')
     declare -A options=()
     while [[ $# -gt 0 ]]; do
         option=$1
@@ -487,7 +491,7 @@ main() {
             || fail "unexpected argument for $action: $option; see localvm help $action"
         [[ -z ${options[$option]+set} ]] || fail "duplicate $option"
         case "$option" in
-            --committed-only|--text-terminal|--fullscreen|--resume|--send|--no-pager|--allow-control-files|--replace|--json|--names)
+            --committed-only|--text-terminal|--fullscreen|--resume|--send|--no-pager|--squash|--allow-control-files|--replace|--json|--names)
                 options[$option]=true; shift;;
             *) [[ $# -ge 2 ]] || fail "$option needs a value"; options[$option]=$2; shift 2;;
         esac
@@ -737,8 +741,9 @@ Then run: localvm serve $short"
         review)
             helper quiet
             helper envelope
-            if [[ -n ${options[--no-pager]:-} ]]; then helper review --no-pager; else helper review; fi;;
-        apply) helper apply "${options[--allow-control-files]:-false}" "${options[--ref]:-}" "${options[--replace]:-false}";;
+            helper review "$([[ -n ${options[--no-pager]:-} ]] && echo false || echo true)" "${options[--squash]:-false}";;
+        apply) helper apply "${options[--allow-control-files]:-false}" "${options[--ref]:-}" "${options[--replace]:-false}" \
+            "${options[--squash]:-false}";;
         shell)
             helper envelope
             helper shell

@@ -193,8 +193,13 @@ def load(config: Path) -> dict:
     if data.get('network_udp') and data.get('network_mode') != 'open':
         raise Refusal('network_udp requires network_mode "open"')
     if 'review' in data:
-        keys(data['review'], ('control_paths',))
-        control_paths(data['review']['control_paths'])
+        keys(data['review'], (), ('control_paths', 'squash'))
+        if not data['review']:
+            raise Refusal('review must set control_paths, squash or both')
+        if 'control_paths' in data['review']:
+            control_paths(data['review']['control_paths'])
+        if type(data['review'].get('squash', False)) is not bool:
+            raise Refusal('review.squash must be a boolean')
     if 'adapter' in data:
         adapter_commands(data['adapter'])
     # The binding covers the repository, the mode and every authority-relevant key, review and

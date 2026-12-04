@@ -479,6 +479,21 @@ def diff(state):
     return changes_since(state, state['base'])
 
 
+def series(state) -> dict:
+    """Snapshot mode: the total patch, each commit of the VM's HEAD with its message, and the uncommitted
+    changes, as raw JSON values; review.py checks them."""
+    if not re.fullmatch('[0-9a-f]{40,64}', state.get('base', '')):
+        raise Refusal('bootstrap incomplete; preserve VM for inspection')
+    sbx('cp', str(GUEST / 'export.py'), state['name'] + ':/tmp/sandbox-export.py')
+    # Base64 of at most 32 MiB of total patch and 32 MiB of commits, plus messages.
+    raw = guest(state, 'python3', '/tmp/sandbox-export.py', 'series', SNAPSHOT_WORK, state['base'],
+                output_limit=96 * 1024**2, timeout=300)
+    try:
+        return json.loads(raw)
+    except ValueError:
+        raise Refusal('unrecognized export from the VM') from None
+
+
 def changes_since(state, commit):
     """The VM's work tree, untracked files included, as a patch against one of its commits."""
     sbx('cp', str(GUEST / 'export.py'), state['name'] + ':/tmp/sandbox-export.py')

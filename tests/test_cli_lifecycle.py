@@ -391,11 +391,14 @@ class BashLifecycleTests(unittest.TestCase):
 
     def test_review_apply_and_status_pass_their_options_literally(self):
         _, calls = self.execute('review', 'demo-test', '--no-pager')
-        self.assertEqual(calls[-1], ['review', '--no-pager'])
+        self.assertEqual(calls[-1], ['review', 'false', 'false'])
+        _, calls = self.execute('review', 'demo-test', '--squash')
+        self.assertEqual(calls[-1], ['review', 'true', 'true'])
         _, calls = self.execute('apply', 'demo-test')
-        self.assertEqual(calls[-1], ['apply', 'false', '', 'false'])
-        _, calls = self.execute('apply', 'demo-test', '--allow-control-files', '--ref', 'feature/x', '--replace')
-        self.assertEqual(calls[-1], ['apply', 'true', 'feature/x', 'true'])
+        self.assertEqual(calls[-1], ['apply', 'false', '', 'false', 'false'])
+        _, calls = self.execute('apply', 'demo-test', '--allow-control-files', '--ref', 'feature/x', '--replace',
+                                '--squash')
+        self.assertEqual(calls[-1], ['apply', 'true', 'feature/x', 'true', 'true'])
         _, calls = self.execute('status', '--json')
         self.assertEqual(calls[-1], ['status', '--json'])
         _, calls = self.execute('status')
@@ -644,7 +647,7 @@ class BashLifecycleTests(unittest.TestCase):
                              cwd=self.root).stdout.splitlines()
         self.assertEqual(out[0], 't1 t2')
         self.assertEqual(out[1].split(), ['t1', 't2', '--confirm'])
-        self.assertEqual(out[2], '--no-pager')
+        self.assertEqual(out[2], '--no-pager --squash')
         self.assertEqual(out[3], 't1 t2')
         self.assertEqual(out[4], '--names')
         self.assertEqual(out[5], 'copy-input')

@@ -307,6 +307,38 @@ class HandoffFlowTests(unittest.TestCase):
         self.assertIn('".github/workflows/x.yml"', warning)
         self.assertIn(f'handed over from fixture-t1 (claude): 1 file carried '
                       f'({directory / "handoffs/1/carried.diff"})', document)
+        self.assertIn('  1/2', document)
+        self.assertIn('fixture-t1 (claude)  claude adds CI', document)
+        self.assertIn('  2/2  uncommitted  fixture-t2 (codex)  localvm: uncommitted work from fixture-t2', document)
+
+    def test_each_commit_keeps_its_author_through_a_return_and_a_second_handoff(self):
+        def work_in(name, path, message):
+            (self.vms.work('fixture-' + name) / path).write_text(message + '\n')
+            commit(self.vms.work('fixture-' + name), message)
+
+        self.ready('t1')
+        work_in('t1', 'a.txt', 'A by claude in t1')
+        self.hand_over('t2', 't1')
+        work_in('t2', 'b.txt', 'B by codex in t2')
+        self.hand_over('t1', 't2', agent='')
+        work_in('t1', 'c.txt', 'C by claude in t1 again')
+        self.hand_over('t3', 't1')
+        work_in('t3', 'd.txt', 'D by codex in t3')
+        (self.vms.work('fixture-t3') / 'e.txt').write_text('uncommitted\n')
+        directory, target = project.read_state(self.config, 'fixture-t3')
+        document = review.review_snapshot(directory, target).decode()
+        for line in ('fixture-t1 (claude)  A by claude in t1', 'fixture-t2 (codex)  B by codex in t2',
+                     'fixture-t1 (claude)  C by claude in t1 again', 'fixture-t3 (codex)  D by codex in t3',
+                     'uncommitted  fixture-t3 (codex)  localvm: uncommitted work from fixture-t3'):
+            self.assertIn(line, document)
+        self.quietly(review.apply, directory, target, False, '')
+        log = run(self.repo, 'log', '--reverse', '--format=%an|%s|%(trailers:key=Instance,valueonly,separator=)',
+                  f'{target["source_commit"]}..localvm/fixture-t3')
+        self.assertEqual(log.split('\n'), ['claude via localvm|A by claude in t1|fixture-t1',
+                                           'codex via localvm|B by codex in t2|fixture-t2',
+                                           'claude via localvm|C by claude in t1 again|fixture-t1',
+                                           'codex via localvm|D by codex in t3|fixture-t3',
+                                           'codex via localvm|localvm: uncommitted work from fixture-t3|fixture-t3'])
 
     def test_a_failure_before_the_vm_exists_removes_the_new_target(self):
         self.ready('t1')
@@ -579,6 +611,9 @@ class ApplyLineageTests(unittest.TestCase):
                              'source_commit': head, 'lineage': lineage,
                              'review': {'patch': 'changes.patch',
                                         'sha256': hashlib.sha256(patch_bytes).hexdigest()}}
+                    review.save_series(directory, state, {'HEAD': {
+                        'start': head, 'tip': None, 'tree': None, 'total': review.encoded(patch_bytes),
+                        'squashed': '', 'commits': []}})
                     review.apply(directory, state, False, '')
                     message = run(repo, 'log', '-1', '--format=%B', f'localvm/demo-{agent}')
                     names = ', '.join(f'{e["name"]} ({e["agent"]})' for e in lineage if e['name'] != state['name'])
