@@ -589,8 +589,8 @@ class BashLifecycleTests(unittest.TestCase):
         result, calls = self.execute('--help')
         self.assertEqual(result.returncode, 0)
         self.assertEqual(calls, [])
-        readme = (CHECKOUT / 'README.md').read_text()
-        documented = readme.split('## Commands\n\n```\n', 1)[1].split('```', 1)[0]
+        commands = (CHECKOUT / 'docs/commands.md').read_text()
+        documented = commands.split('## Synopsis\n\n```\n', 1)[1].split('```', 1)[0]
         self.assertIn(documented.strip(), result.stdout)
         result, _ = self.execute('completion', 'bash')
         self.assertEqual(result.returncode, 0)

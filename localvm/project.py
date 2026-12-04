@@ -51,7 +51,7 @@ def no_duplicates(pairs):
 
 def keys(value, expected, optional=()):
     if not isinstance(value, dict) or not set(expected) <= set(value) <= {*expected, *optional}:
-        raise Refusal('missing or unknown configuration keys; see the README configuration reference')
+        raise Refusal('missing or unknown configuration keys; see docs/configuration.md')
 
 
 def text(value):

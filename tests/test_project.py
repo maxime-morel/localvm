@@ -215,7 +215,7 @@ class ConfigTests(unittest.TestCase):
         self.assertNotEqual(project.load(self.path)['binding'], config['binding'])
         self.assertIn('adapter:   none', self.cli('config').stdout)
         refused = self.cli('build', 't1')
-        self.assertIn(f'no adapter in {self.path}; see README', refused.stderr)
+        self.assertIn(f'no adapter in {self.path}; see docs/configuration.md', refused.stderr)
         self.path.write_text(json.dumps({**bare, 'adapter': {'kind': 'commands'}}))
         with self.assertRaises(Refusal):
             project.load(self.path)

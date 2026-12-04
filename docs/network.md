@@ -1,0 +1,62 @@
+# Network profiles
+
+Back to the [README](../README.md#your-own-project).
+
+`localvm init-policy` sets a global deny-all policy once for the sbx installation. Each project then
+picks one of two profiles with the `network_mode` key of its [configuration](configuration.md).
+
+**restricted** (the default, when `network_mode` is absent): only the listed exact TCP destinations
+and the known agent-kit destinations are permitted. Unknown grants, including an unexpected wildcard
+or UDP grant, are refused.
+
+**open** is a trade-off: the application can reach any destination, and so can the agent, which
+can then send anything it reads to any server. Use it only when the application cannot work with a
+fixed list.
+
+## Open
+
+For an application that discovers its destinations while running, such as a crawler or a tool that
+calls URLs its users type, add this to its **external project configuration before preparing a new
+instance**:
+
+```json
+"network_mode": "open",
+"network_udp": false
+```
+
+Open adds a TCP `**` allow rule scoped to this instance: the `network` list is kept in the
+configuration but no longer restricts outbound TCP. It keeps global deny-all, rejects global
+allow rules, preserves the kit-integration deny rules, and does not change another VM's rules.
+The selected profile is saved in the instance and shown by `config` and `status`. localvm verifies
+its grants before running commands. The VM keeps its other boundaries: filesystem, Docker, MCP and
+loopback port.
+
+Open changes permitted destinations, not the network implementation. Docker Sandboxes proxies TCP;
+ICMP remains blocked. Tools that rely on raw packets, ICMP or local-network discovery will see a
+different network than on a conventional host; use a dedicated conventional VM for those. See
+Docker's [isolation documentation](https://docs.docker.com/ai/sandboxes/security/isolation/).
+
+## UDP
+
+If the application needs external UDP, also set `"network_udp": true`. localvm checks these sbx
+settings and refuses with the missing command instead of enabling installation-wide features itself:
+
+```bash
+sbx settings set platform.allowExperimentalFeatures true
+sbx settings set feature.udp-egress true
+```
+
+These switches enable an experimental capability for the sbx installation; they do not add allow
+rules to other VMs. localvm grants UDP only to an instance configured to request it. Docker still
+blocks some UDP destinations, notably local-network destinations, even with an open rule. See
+[Docker's UDP limitations](https://docs.docker.com/ai/governance/local/network-rules/#allow-outbound-udp).
+
+## Changing profile
+
+Changing either key changes the [binding](configuration.md#binding): an existing instance must keep
+its original configuration to remain usable, so finish its review, apply, export and destroy before
+editing it. To keep it alongside a new open instance, use a separate external configuration with a
+different namespace and select it with `--config`.
+
+Do not add wildcard rules manually: a restricted instance will correctly refuse them. localvm never
+resets global policy to make a profile work.

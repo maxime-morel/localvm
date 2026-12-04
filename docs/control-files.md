@@ -3,7 +3,7 @@
 `localvm review` lists the changed paths that can make a tool, a hook, a build or the agent itself
 run code on your host once the change is applied. `localvm apply` refuses them until you pass
 `--allow-control-files` or type `yes` on a terminal. The list is a warning, never a safety
-guarantee: read every line of the diff. Back to the [README](../README.md#review-and-apply).
+guarantee: read every line of the diff. Back to [Review, apply and destroy](review-and-apply.md#control-files).
 
 A changed path is a control file when any of these rules matches. Every comparison ignores case.
 **Names** match any component of the path, at any depth (`sub/dir/Makefile`, `makefile/x`).

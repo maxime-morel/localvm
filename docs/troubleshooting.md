@@ -1,0 +1,36 @@
+# Troubleshooting
+
+Back to the [README](../README.md).
+
+## Codex clipboard
+
+`localvm agent` opens Codex with `--no-alt-screen` and `-c 'tui.copy_on_select="never"'` by default.
+The first preserves the terminal scrollback; the second disables Codex's automatic clipboard copy
+on mouse release. Use the terminal's selection and copy/paste shortcuts (commonly Ctrl+Shift+C and
+Ctrl+Shift+V). Hold Shift while selecting if the application captures the mouse. This avoids relying
+on a graphical clipboard client inside the VM. A manual in-app clipboard action may still fail when
+no clipboard backend is available; a `Broken pipe` message there does not imply that Git work was
+lost. See also the [Codex terminal options](commands.md#codex-terminal-options).
+
+## Recovering an interrupted creation
+
+`create` writes the phase `creating` to `state.json` just before asking sbx for the VM. If sbx exits
+with an error (a Docker sign-in refresh that fails with 401, for example), localvm checks that no VM
+of that name exists and, in clone mode, that the host repository has no `sandbox-<name>` remote. Only
+then does it return the instance to `prepared`, so `localvm create <name>` can simply be run again.
+
+If the command times out or is killed, if `sbx ls` cannot be read, or if sbx left a VM or a remote
+behind, no VM ID is recorded, the phase stays `creating`, and localvm refuses to adopt or retry.
+Ownership can then only be judged on clues, in `sbx inspect <name> --json`:
+
+- `created_at` comes just after the last write of the host's `state.json`;
+- `kits` holds the profile's kit;
+- `cpus` and `memory` match the project configuration;
+- `ports` is `127.0.0.1:<port>-><guest port>/tcp4` (absent or null if the VM is stopped);
+- `runtime_mounts` is empty, and `host_mounts` is empty (snapshot) or holds only the read-only
+  `/run/sandbox/source` mount of your repository (clone).
+
+These clues make ownership probable, not certain. A name alone proves nothing. If in doubt, delete
+nothing. If the VM holds work, export it by hand with `sbx exec` first (in clone mode,
+`git fetch sandbox-<name>` from the repository). Only then may you remove it with `sbx rm <name>`, and
+prepare a **new** name.
