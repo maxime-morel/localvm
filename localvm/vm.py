@@ -368,7 +368,7 @@ def envelope(directory, state):
 
 
 def udp_check(state):
-    if state.get('network_udp'):
+    if state['network']['udp']:
         for key in ('platform.allowExperimentalFeatures', 'feature.udp-egress'):
             if sbx('settings', 'get', key).decode().strip() != 'true':
                 raise Refusal(f'UDP requested but {key} is off; enable it explicitly with: '
@@ -376,9 +376,9 @@ def udp_check(state):
 
 
 def check_network_grants(state, rules, denied):
-    opened = state.get('network_mode', 'restricted') == 'open'
-    allowed = set(state['network']) | PROVIDERS[state['agent']] | KIT_DOWNLOADS
-    protocols = {'net:connect:tcp'} | ({'net:connect:udp'} if state.get('network_udp') else set())
+    opened = state['network']['mode'] == 'open'
+    allowed = set(state['network']['allow']) | PROVIDERS[state['agent']] | KIT_DOWNLOADS
+    protocols = {'net:connect:tcp'} | ({'net:connect:udp'} if state['network']['udp'] else set())
     covered = set()
     for rule in rules:
         if rule.get('decision') != 'allow' or rule.get('resource_type') not in ('network', 'http'):
@@ -462,14 +462,14 @@ def sync_network(state):
               for resource in rule.get('resources', [])}
     for resource in sorted(BLOCKED_KIT[state['agent']] - denied):
         sbx('policy', 'deny', 'network', '--sandbox', state['name'], resource)
-    if state.get('network_mode', 'restricted') == 'open':
-        for protocol in ('tcp', 'udp') if state.get('network_udp') else ('tcp',):
+    if state['network']['mode'] == 'open':
+        for protocol in ('tcp', 'udp') if state['network']['udp'] else ('tcp',):
             if not any(r.get('scope') == 'sandbox:' + state['name'] and r.get('decision') == 'allow'
                        and r.get('resource_type') == 'network' and r.get('resources') == ['**']
                        and f'net:connect:{protocol}' in r.get('actions', []) for r in policy['rules']):
                 sbx('policy', 'allow', 'network', '--sandbox', state['name'], '--protocol', protocol, '**')
         return
-    for resource in state['network']:
+    for resource in state['network']['allow']:
         if resource not in existing:
             sbx('policy', 'allow', 'network', '--sandbox', state['name'], resource)
 

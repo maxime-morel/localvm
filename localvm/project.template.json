@@ -9,5 +9,5 @@
     "claude": "docker.io/sbx/claude:latest",
     "codex": "docker.io/sbx/codex:latest"
   },
-  "network": []
+  "network": {"mode": "restricted", "allow": []}
 }

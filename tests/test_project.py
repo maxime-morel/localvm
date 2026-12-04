@@ -171,9 +171,10 @@ class ConfigTests(unittest.TestCase):
                  ('agents', {'codex': 'foreign/kit:latest'}),
                  ('resources', {'cpus': True, 'memory': '8g'}),
                  ('ports', {'guest': 9010, 'min': 8020, 'max': 8000}),
-                 ('network', ['*.docker.io:443']), ('network', ['10.0.0.0/8:443']),
-                 ('network', ['https://pypi.org:443']), ('network', ['pypi.org']),
-                 ('network', ['pypi.org:443', 'pypi.org:443']), ('network', 'pypi.org:443'),
+                 *[('network', {'mode': 'restricted', 'allow': allow})
+                   for allow in (['*.docker.io:443'], ['10.0.0.0/8:443'], ['https://pypi.org:443'], ['pypi.org'],
+                                 ['pypi.org:443', 'pypi.org:443'], 'pypi.org:443')],
+                 ('network', ['pypi.org:443']),
                  ('adapter', {'kind': 'commands', 'build': 'sh -c id'})]
         for key, value in cases:
             with self.subTest(key=key, value=value):
@@ -235,7 +236,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(self.cli('list', '--names').stdout.split(), ['codex', 'second'])
         changes = {'mode': 'clone', 'agents': {'claude': 'docker.io/sbx/claude:latest'},
                    'resources': {'cpus': 4, 'memory': '8g'}, 'ports': {'guest': 8080, 'min': 23010, 'max': 23099},
-                   'network_mode': 'open', 'review': {'squash': True},
+                   'network': {'mode': 'open'}, 'review': {'squash': True},
                    'adapter': {**self.data['adapter'], 'build': ['make']}}
         self.path.write_text(json.dumps({**self.data, **changes}))
         status = self.cli('status', 'fixture-codex')
@@ -269,23 +270,36 @@ class ConfigTests(unittest.TestCase):
 
     def test_init_writes_no_adapter_and_no_network(self):
         self.path.unlink()
-        config = project.load(project.init(self.repo, '', 'snapshot'))
-        self.assertEqual((config['network'], config.get('adapter'), config['mode']), ([], None, 'snapshot'))
+        path = project.init(self.repo, '', 'snapshot')
+        self.assertEqual(json.loads(path.read_text())['network'], {'mode': 'restricted', 'allow': []})
+        config = project.load(path)
+        self.assertEqual(config.get('adapter'), None)
+        self.assertEqual(config['network'], {'mode': 'restricted', 'allow': [], 'udp': False})
 
-    def test_network_profiles_are_optional_fixed_at_creation_and_udp_requires_open(self):
-        self.assertNotIn('network_mode', project.load(self.path))
+    def test_network_profile_is_fixed_at_creation_allow_is_for_restricted_and_udp_for_open(self):
         self.assertEqual(self.cli('prepare', 't1', '--agent', 'codex').returncode, 0)
-        self.path.write_text(json.dumps({**self.data, 'network_mode': 'open', 'network_udp': True}))
+        self.path.write_text(json.dumps({**self.data, 'network': {'mode': 'open', 'udp': True}}))
         config = project.load(self.path)
-        self.assertNotIn('network_mode', project.read_state(config, 'fixture-t1')[1])
+        self.assertEqual(project.read_state(config, 'fixture-t1')[1]['network'],
+                         {'mode': 'restricted', 'allow': ['registry-1.docker.io:443'], 'udp': False})
         self.assertEqual(self.cli('prepare', 't2', '--agent', 'codex').returncode, 0)
-        state = project.read_state(config, 'fixture-t2')[1]
-        self.assertEqual((state['network_mode'], state['network_udp']), ('open', True))
-        for data in ({'network_mode': 'allow-all'}, {'network_mode': []}, {'network_udp': True},
-                     {'network_mode': 'open', 'network_udp': 'true'}):
-            with self.subTest(data=data):
-                self.path.write_text(json.dumps({**self.data, **data}))
-                with self.assertRaises(Refusal): project.load(self.path)
+        self.assertEqual(project.read_state(config, 'fixture-t2')[1]['network'],
+                         {'mode': 'open', 'allow': [], 'udp': True})
+        self.assertIn('network:   open (TCP + UDP)', self.cli('config').stdout)
+        for network, message in (({'mode': 'allow-all'}, 'network.mode must be'),
+                                 ({'mode': []}, 'network.mode must be'),
+                                 ({'allow': []}, 'missing or unknown'),
+                                 ({'mode': 'open', 'proxy': 1}, 'missing or unknown'),
+                                 ({'mode': 'restricted', 'udp': True}, 'only for mode "open"'),
+                                 ({'mode': 'open', 'udp': 'true'}, 'must be a boolean'),
+                                 ({'mode': 'open', 'allow': []}, 'only for mode "restricted"')):
+            with self.subTest(network=network):
+                self.path.write_text(json.dumps({**self.data, 'network': network}))
+                with self.assertRaisesRegex(Refusal, message):
+                    project.load(self.path)
+        self.path.write_text(json.dumps({**self.data, 'network_mode': 'open'}))
+        with self.assertRaisesRegex(Refusal, 'missing or unknown'):
+            project.load(self.path)
 
     def test_init_gives_each_project_a_port_range_no_other_project_touches(self):
         # The fixture project uses 22010-22099; one more holds part of the first block.

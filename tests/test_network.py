@@ -8,7 +8,7 @@ from localvm.snapshot import Refusal
 
 
 class NetworkTests(unittest.TestCase):
-    state = {'name': 'demo-t1', 'agent': 'codex', 'network': [], 'network_mode': 'open'}
+    state = {'name': 'demo-t1', 'agent': 'codex', 'network': {'mode': 'open', 'allow': [], 'udp': False}}
 
     def rule(self, protocol='tcp', scope='sandbox:demo-t1'):
         return {'decision': 'allow', 'scope': scope, 'resource_type': 'network',
@@ -21,7 +21,8 @@ class NetworkTests(unittest.TestCase):
             with self.subTest(rules=rules), self.assertRaises(Refusal):
                 vm.check_network_grants(self.state, rules, set())
         with self.assertRaises(Refusal):
-            vm.check_network_grants({**self.state, 'network_mode': 'restricted'}, [self.rule()], set())
+            vm.check_network_grants({**self.state, 'network': {'mode': 'restricted', 'allow': [], 'udp': False}},
+                                    [self.rule()], set())
 
     def test_sync_adds_only_missing_protocols_to_this_instance(self):
         with patch.object(vm, 'sbx', return_value=b'{"rules": []}') as sbx:
@@ -33,7 +34,7 @@ class NetworkTests(unittest.TestCase):
         self.assertEqual(sbx.call_count, 1)
 
     def test_udp_requires_both_explicit_configuration_and_enabled_sbx_features(self):
-        state = {**self.state, 'network_udp': True}
+        state = {**self.state, 'network': {**self.state['network'], 'udp': True}}
         for actual in (b'false', b'unknown'):
             with patch.object(vm, 'sbx', return_value=actual) as sbx, self.assertRaisesRegex(Refusal, 'enable it explicitly'):
                 vm.sync_network(state)

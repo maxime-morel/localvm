@@ -264,9 +264,6 @@ def initial_state(config, instance, agent, port) -> dict:
              'port': port, 'guest_port': config['ports']['guest'], 'repo': config['repo'],
              'resources': config['resources'], 'network': config['network'], 'phase': 'prepared',
              'owner': str(uuid.uuid4())}
-    for key in ('network_mode', 'network_udp'):
-        if key in config:
-            state[key] = config[key]
     return state
 
 
@@ -458,6 +455,10 @@ def handoff_line(config, state, targets) -> str:
     return '; '.join(links)
 
 
+def network_line(network) -> str:
+    return f'{network["mode"]} ({"TCP + UDP" if network["udp"] else "TCP"})'
+
+
 def status_lines(config, state, info, targets=()) -> list[str]:
     short = project.short(config, state['name'])
     phase = state['phase']
@@ -497,8 +498,7 @@ def status_lines(config, state, info, targets=()) -> list[str]:
             f'  mode     {start}',
             f'  agent    {state["agent"]}',
             *([f'  handoff  {links}'] if links else []),
-            f'  network  {state.get("network_mode", "restricted")}'
-            f'{" (TCP + UDP)" if state.get("network_udp") else " (TCP)"}',
+            f'  network  {network_line(state["network"])}',
             f'  port     http://127.0.0.1:{state["port"]}/ -> guest {state["guest_port"]}',
             f'  VM       {vm_line}',
             f'  review   {review_line}',
@@ -522,8 +522,7 @@ def status(config, directory, state, as_json):
         print(json.dumps({'name': state['name'], 'mode': state['mode'], 'agent': state['agent'],
                           'lineage': state.get('lineage', []),
                           'handed_over_to': [t['name'] for t in targets],
-                          'network_mode': state.get('network_mode', 'restricted'),
-                          'network_udp': state.get('network_udp', False),
+                          'network': state['network'],
                           'phase': state['phase'], 'port': state['port'], 'source_commit': state['source_commit'],
                           'id': state.get('id'),
                           'state': info.get('state'), 'sessions': info.get('sessions')}, indent=2))
@@ -649,7 +648,7 @@ def doctor(config_arg) -> bool:
     if config['mode'] == 'snapshot':
         check('Git identity', lambda: (True, operator_identity(Path(config['repo']))['GIT_COMMITTER_NAME']))
     if sbx_ok:
-        if config.get('network_udp'):
+        if config['network']['udp']:
             check('UDP feature', lambda: (dev.udp_check(config) is None, 'experimental UDP enabled'))
         for agent in sorted(config['agents']):
             service = dev.SERVICE[agent]
@@ -667,7 +666,7 @@ def print_init(path):
           '  ports.guest     the port your service listens on inside the VM (8080)\n'
           f'  ports.min/max   host loopback ports, {config["ports"]["min"]}–{config["ports"]["max"]}: '
           'a range no other project uses\n'
-          '  network         exact host:port destinations your build and tests need (none yet)\n'
+          '  network.allow   exact host:port destinations your build and tests need (none yet)\n'
           '  adapter         optional build, test, serve and health argv, run inside the VM')
     print('\n'.join(prompt.next_lines('localvm doctor', 'localvm agent codex    # or claude')))
 
@@ -733,8 +732,7 @@ def project_operation(config, root, operation, args):
         print(f'config:    {config["config"]}\nrepo:      {config["repo"]}\nmode:      {config["mode"]}\n'
               f'namespace: {config["namespace"]}\nstate:     {root}\n'
               f'adapter:   {adapter}\n'
-              f'network:   {config.get("network_mode", "restricted")}'
-              f'{" (TCP + UDP)" if config.get("network_udp") else " (TCP)"}\n'
+              f'network:   {network_line(config["network"])}\n'
               f'controls:  {", ".join(review.extra_controls(config)) or "built-in list only"}\n'
               f'apply:     {"one commit per review" if review.squash_default(config) else "one commit per VM commit"}')
     elif operation == 'init-guard':
@@ -834,8 +832,10 @@ def instance_operation(config, directory, state, operation, args):
     elif operation == 'network':
         dev.owned(directory, state)
         dev.policy_check(state)
-        # Destinations added to the configuration reach existing instances; removed ones stay granted.
-        state['network'] += [entry for entry in config['network'] if entry not in state['network']]
+        # Destinations added to the configuration reach existing restricted instances; removed ones stay granted.
+        if state['network']['mode'] == 'restricted':
+            allowed = state['network']['allow']
+            allowed += [entry for entry in config['network']['allow'] if entry not in allowed]
         dev.save(directory, state)
         dev.sync_network(state)
     elif operation == 'envelope':

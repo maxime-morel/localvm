@@ -136,8 +136,8 @@ Run `localvm init` in your repository. It writes a minimal configuration to
 `~/.config/localvm/projects/<namespace>.json`, **outside the repository**, so the agent can never
 change it. Then edit what your project needs:
 
-- `network`: the exact `host:port` destinations your build and tests need. This is where most of the
-  work goes: start with what your Dockerfile and package manager download, run `create` and
+- `network.allow`: the exact `host:port` destinations your build and tests need. This is where most
+  of the work goes: start with what your Dockerfile and package manager download, run `create` and
   `build`, and read `sbx policy log` to see what was blocked. An application that discovers its
   destinations while running needs the [open profile](docs/network.md).
 - `adapter`: the four commands `build`, `test`, `serve` and `health`, run inside the VM.
