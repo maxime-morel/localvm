@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Host side of sbx clone mode: the sandbox-<name> remote, fetches and the agent's commits.
 
-Observed with sbx 0.54.1: `sbx create --clone` mounts the repository read-only
+Observed with sbx 0.55.0: `sbx create --clone` mounts the repository read-only
 at /run/sandbox/source and clones it inside the VM at the same absolute path,
 on the host's checked-out branch. It adds a `sandbox-<name>` remote to the host
 repository whose upload-pack runs `sbx upload-pack` through the sandboxd socket,
