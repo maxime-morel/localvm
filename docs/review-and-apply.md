@@ -40,6 +40,7 @@ When a snapshot has no code changes, review records the empty patch but prints o
 ```text
 localvm review localvm-demo-t2 (snapshot)
 no code changes.
+
 next: localvm destroy t2
 ```
 

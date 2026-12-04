@@ -693,7 +693,7 @@ class VmlessDestroyTests(unittest.TestCase):
                 patch('sys.stdout', io.StringIO()) as out:
             host.status(CONFIG, Path('/unused'), state, False)
         self.assertIn('VM       absent or foreign', out.getvalue())
-        self.assertIn('next: localvm destroy a (the VM is gone', out.getvalue())
+        self.assertIn('next: localvm destroy a    # the VM is gone', out.getvalue())
 
 
 class StatusTests(unittest.TestCase):
@@ -706,16 +706,26 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(lines[0], 'a (demo-a): ready')
         self.assertIn('  mode     snapshot, imported commit aaaaaaaaaaaa', lines)
         self.assertIn('  VM       running, 0 open sessions', lines)
-        self.assertEqual(lines[-1], 'next: localvm agent a (agent session), then localvm review a')
+        self.assertEqual(lines[-4:], ['', 'next:', '  localvm agent a', '  localvm review a'])
         review = {'patch': 'p', 'sha256': 'f' * 64}
         self.assertEqual(self.lines(review=review)[-1], 'next: localvm apply a')
         applied = self.lines(review=review, applied={'branch': 'localvm/demo-a', 'commit': 'f' * 64})
         self.assertIn('  review   applied as branch localvm/demo-a', applied)
-        self.assertEqual(applied[-1], 'next: git merge localvm/demo-a, then localvm destroy a')
+        self.assertEqual(applied[-3:], ['next:', '  git merge localvm/demo-a', '  localvm destroy a'])
         self.assertEqual(self.lines(phase='prepared')[-1], 'next: localvm agent a')
-        self.assertEqual(self.lines(phase='removed')[-1], 'next: localvm agent codex (a new instance)')
+        self.assertEqual(self.lines(phase='removed')[-1], 'next: localvm agent codex    # a new instance')
+        self.assertEqual(self.lines(phase='creating')[-1],
+                         'next: # see "Recovering an interrupted creation" in docs/troubleshooting.md')
         empty = self.lines(review={'patch': 'p', 'sha256': hashlib.sha256(b'').hexdigest()})
         self.assertIn('  review   nothing to apply', empty)
+
+    def test_next_lines_hold_one_command_each_and_bold_the_label_only_on_a_terminal(self):
+        self.assertEqual(host.prompt.next_lines('localvm apply a'), ['', 'next: localvm apply a'])
+        self.assertEqual(host.prompt.next_lines('git merge b', 'localvm destroy a'),
+                         ['', 'next:', '  git merge b', '  localvm destroy a'])
+        with patch('sys.stdout') as out:
+            out.isatty.return_value = True
+            self.assertEqual(host.prompt.next_lines('localvm apply a'), ['', '\x1b[1mnext:\x1b[0m localvm apply a'])
 
     def test_status_json_keeps_its_fields_and_a_removed_instance_needs_no_sbx(self):
         state = {**STATE, 'phase': 'removed', 'source_commit': 'a' * 40, 'project_binding': 'b', 'id': 'x'}
