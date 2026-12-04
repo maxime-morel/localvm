@@ -284,7 +284,7 @@ class BashLifecycleTests(unittest.TestCase):
 
     def test_handoff_locks_the_target_then_reads_beside_a_source_session_only(self):
         source = self.root / 'private state/.demo-t1.lock'
-        for holder, refusal in (('session', ''), ('shell', ''),
+        for holder, refusal in (('session', ''),
                                 ('review', 't1 is in use by localvm review; wait for it to finish, then retry'),
                                 ('', 't1 has an operation in progress; wait for it to finish, then retry')):
             with self.subTest(holder=holder), source.open('w') as held:
@@ -496,7 +496,6 @@ class BashLifecycleTests(unittest.TestCase):
         lock = self.root / 'private state/.demo-test.lock'
         cases = (('session', 'test is in use by localvm agent (the agent session); quit it first'),
                  ('agent', 'test is in use by localvm agent; wait for it to finish, then retry'),
-                 ('shell', 'test is in use by localvm shell; exit that shell first'),
                  ('review', 'test is in use by localvm review; wait for it to finish, then retry'),
                  ('', 'test has an operation in progress; wait for it to finish, then retry'),
                  ('$(id) x', 'test has an operation in progress; wait for it to finish, then retry'))
@@ -525,27 +524,37 @@ class BashLifecycleTests(unittest.TestCase):
         self.assertEqual(calls[-1], [*SESSION, *CODEX_TEXT_ARGS])
         self.assertEqual(lock.read_text(), '')
 
-    def test_serve_during_an_agent_session_explains_how_to_retry(self):
+    def test_only_the_commands_that_write_or_stop_wait_for_an_agent_session(self):
         lock = self.root / 'private state/.demo-test.lock'
         with lock.open('w') as held:
             held.write('session\n')
             held.flush()
             fcntl.flock(held, fcntl.LOCK_EX)
-            result, calls = self.execute('serve', 'test')
-            self.assertEqual(result.returncode, 2)
-            self.assertEqual(result.stderr, 'refused: Cannot run serve on test while its agent session is open.\n'
-                             'Exit the agent first; the VM and your work remain available.\n'
-                             'Then run: localvm serve test\n')
-            self.assertEqual([c[0] for c in calls], ['context', 'resolve'])
+            for args, last in ((('status', 'test'), 'status'), (('serve', 'test'), 'development'),
+                               (('shell', 'test'), 'shell'), (('copy', './scan', 'test:data/'), 'copy'),
+                               (('agent-smoke', 'test'), 'smoke')):
+                with self.subTest(args=args):
+                    result, calls = self.execute(*args)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(calls[-1][0], last)
+            for args in (('review', 'test'), ('destroy', 'test', '--confirm', 'test'), ('stop', 'test')):
+                with self.subTest(args=args):
+                    result, calls = self.execute(*args)
+                    self.assertEqual(result.stderr, 'refused: test is in use by localvm agent (the agent session); '
+                                                    'quit it first\n')
+                    self.assertEqual([c[0] for c in calls], ['context', 'resolve'])
+            self.assertEqual(lock.read_text(), 'session\n')
 
-    def test_shell_opens_after_the_envelope_under_the_lock(self):
+    def test_shell_opens_after_the_envelope_without_the_lock(self):
         result, calls = self.execute('shell', 't1')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([c[0] for c in calls], ['context', 'resolve', 'fields', 'envelope', 'shell'])
+        # An open shell never blocks agent, review or any other command.
+        self.assertFalse((self.root / 'private state/.demo-t1.lock').exists())
         self.assertIn('next: localvm review t1', result.stdout)
         self.assert_stops_at_each_guard('shell', ['t1'], [c[0] for c in calls], ['resolve', 'envelope'])
 
-    def test_copy_selects_the_endpoint_instance_then_uses_the_lock_and_envelope(self):
+    def test_copy_selects_the_endpoint_instance_then_checks_the_envelope(self):
         for source, target, name in (('./data/scan', 't1:data/runs/', 't1'),
                                      ('vm:data/scan', '../exports/', '')):
             result, calls = self.execute('copy', source, target)
@@ -556,14 +565,6 @@ class BashLifecycleTests(unittest.TestCase):
         for guard in ('copy-name', 'resolve', 'envelope'):
             result, calls = self.execute('copy', './scan', 't1:data/', fail=guard)
             self.assertNotEqual(result.returncode, 0)
-            self.assertNotIn('copy', [c[0] for c in calls])
-        lock = self.root / 'private state/.demo-t1.lock'
-        with lock.open('w') as held:
-            held.write('session\n')
-            held.flush()
-            fcntl.flock(held, fcntl.LOCK_EX)
-            result, calls = self.execute('copy', './scan', 't1:data/')
-            self.assertIn('quit it first', result.stderr)
             self.assertNotIn('copy', [c[0] for c in calls])
 
     def test_text_terminal_for_claude_is_refused_before_anything_is_prepared(self):

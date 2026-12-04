@@ -68,9 +68,8 @@ localvm agent                          # opens Codex in t1
 ```
 
 `vm:` selects the project's only active instance; with several, name one (`t1:data/runs/`).
-`copy` needs the agent and any `localvm shell` to be closed. It never merges into an existing
-folder: copy each folder once, under a new name if needed. The data stays out of the code review
-as long as the imported `.gitignore` ignores it.
+`copy` never merges into an existing folder: copy each folder once, under a new name if needed. The
+data stays out of the code review as long as the imported `.gitignore` ignores it.
 
 If the Compose file bind-mounts `./data` into the container, the running application sees copied
 data at once: refresh the page. Data stored elsewhere (a database volume, for example) needs the
@@ -81,7 +80,7 @@ application's own import or backup tools.
 A source edit or a commit in the VM does not change the running application: it still serves the
 image built by the last `serve`. Inside a new session, the agent has session-local `build`, `test`,
 `serve` and `health` commands that call the same adapter, and it is told to rebuild and check the
-result after a change, unless a job is running. From the host, exit the agent first, then:
+result after a change, unless a job is running. From the host, even with the agent open:
 
 ```bash
 localvm serve t1

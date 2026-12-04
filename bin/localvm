@@ -16,6 +16,8 @@ fail() { printf 'refused: %s\n' "$*" >&2; exit 2; }
 
 PROJECT_COMMANDS='init config doctor init-policy list completion help'
 INSTANCE_COMMANDS='agent handoff review apply destroy status shell stop prepare create engine build test serve health agent-smoke copy'
+# They write the state or change the VM's lifecycle: one at a time per instance. The others take no lock.
+LOCKED_COMMANDS='agent handoff review apply destroy stop prepare create'
 
 usage() {
     cat <<'USAGE'
@@ -307,15 +309,11 @@ HELP
 localvm serve [NAME]
 
 Launch your application inside an existing VM using the configured serve command.
-This opens no agent session. The configuration decides whether the application
-runs in the background and whether it is rebuilt; serve prints its published URL
-after the command succeeds.
+This opens no agent session, and works while one is open. The configuration
+decides whether the application runs in the background and whether it is
+rebuilt; serve prints its published URL after the command succeeds.
 
-Exit the agent session before running serve: one command at a time per instance.
-Exiting the agent keeps the VM and your work. An application already running in
-the background can remain accessible while you open the agent again with agent.
-
-Example: localvm serve t1, then localvm agent t1
+Example: localvm serve t1
 HELP
         ;;
         engine|build|test|health) cat <<'HELP'
@@ -330,7 +328,7 @@ HELP
         copy|cp) cat <<'HELP'
 localvm copy SOURCE DEST
 
-Copy a file or directory between your host and an existing VM, under its lock.
+Copy a file or directory between your host and an existing VM.
 Alias: localvm cp.
 Use vm:PATH for the project's only active instance, or t1:PATH to select one.
 Guest paths are relative to its project workspace, or absolute within it.
@@ -338,8 +336,8 @@ Host paths are relative to this terminal's directory. Exactly one side must be
 a VM path. A trailing slash creates a destination directory if it is absent;
 an existing directory receives the source's basename. Nothing is merged or replaced.
 
-Exit the agent first. Symlinks, hardlinks, special files, Git/credential folders
-and potential uploaded secrets are refused. Limit: 1 GiB and 50000 entries per copy.
+Symlinks, hardlinks, special files, Git/credential folders and potential uploaded
+secrets are refused. Limit: 1 GiB and 50000 entries per copy.
 Exports into a Git repository must go to an ignored path, never tracked source.
 Use review and apply to bring code back. Runtime data is lost on destroy unless exported.
 
@@ -616,43 +614,37 @@ main() {
     fi
     # A refusal that names the command holding an instance's lock: $1 short name, $2 holder.
     held() {
-        case $2 in
-            session) fail "$1 is in use by localvm agent (the agent session); quit it first";;
-            shell) fail "$1 is in use by localvm shell; exit that shell first";;
-        esac
-        if [[ " $INSTANCE_COMMANDS " == *" $2 "* ]]; then
+        if [[ $2 == session ]]; then fail "$1 is in use by localvm agent (the agent session); quit it first"; fi
+        if [[ " $LOCKED_COMMANDS " == *" $2 "* ]]; then
             fail "$1 is in use by localvm $2; wait for it to finish, then retry"
         fi
         fail "$1 has an operation in progress; wait for it to finish, then retry"
     }
-    # Hold one lock for the entire lifecycle action, including interactive sessions.
-    # The state paths and the lock's non-symlink status were checked by the resolve step.
-    # The holder writes its command in the file, so a refused command can say what to do.
-    lock_file="$state_root/.$instance.lock"
-    exec {lock_fd}<> "$lock_file"
-    if ! flock -n "$lock_fd"; then
-        holder=
-        read -r holder < "$lock_file" || true
-        if [[ $holder == session && $action == serve ]]; then
-            fail "Cannot run serve on $short while its agent session is open.
-Exit the agent first; the VM and your work remain available.
-Then run: localvm serve $short"
-        fi
-        if [[ $holder == session && $action == handoff ]]; then
-            fail "$short has an open session; quit it first (its conversation is resumed afterwards)"
-        fi
-        held "$short" "$holder"
-    fi
-    printf '%s\n' "$action" > "$lock_file"
     source_lock_file='' source_fd=''
     release_source() {
         if [[ -n $source_lock_file ]]; then : > "$source_lock_file"; source_lock_file=''; fi
         if [[ -n $source_fd ]]; then exec {source_fd}>&-; source_fd=''; fi
     }
-    # Emptied on exit, still under the lock: the next holder never inherits a stale name.
-    trap 'rm -f -- "$context_file"; : > "$lock_file"; release_source' EXIT
+    if [[ " $LOCKED_COMMANDS " == *" $action "* ]]; then
+        # Held for the entire action, agent sessions included.
+        # The state paths and the lock's non-symlink status were checked by the resolve step.
+        # The holder writes its command in the file, so a refused command can say what to do.
+        lock_file="$state_root/.$instance.lock"
+        exec {lock_fd}<> "$lock_file"
+        if ! flock -n "$lock_fd"; then
+            holder=
+            read -r holder < "$lock_file" || true
+            if [[ $holder == session && $action == handoff ]]; then
+                fail "$short has an open session; quit it first (its conversation is resumed afterwards)"
+            fi
+            held "$short" "$holder"
+        fi
+        printf '%s\n' "$action" > "$lock_file"
+        # Emptied on exit, still under the lock: the next holder never inherits a stale name.
+        trap 'rm -f -- "$context_file"; : > "$lock_file"; release_source' EXIT
+    fi
     if [[ $action == handoff ]]; then
-        # The source is only read. An agent or shell session may keep it; any other command may not.
+        # The source is only read: its agent session may hold its lock, no other command may.
         exec {source_fd}<> "$state_root/.$source_instance.lock"
         if flock -n "$source_fd"; then
             source_lock_file="$state_root/.$source_instance.lock"
@@ -660,7 +652,7 @@ Then run: localvm serve $short"
         else
             holder=
             read -r holder < "$state_root/.$source_instance.lock" || true
-            [[ $holder == session || $holder == shell ]] || held "$source_short" "$holder"
+            [[ $holder == session ]] || held "$source_short" "$holder"
             exec {source_fd}>&-
             source_fd=''
         fi

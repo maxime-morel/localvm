@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Maxime Morel-Bailly
 # SPDX-License-Identifier: MIT
-"""Explicit data transfers under the instance lock, with bounded untrusted downloads."""
+"""Explicit data transfers between the host and a VM, with bounded untrusted downloads."""
 from __future__ import annotations
 
 import os
