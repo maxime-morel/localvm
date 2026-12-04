@@ -33,18 +33,21 @@ def instructions(state, runner=''):
             'A guest commit does not apply anything on the host, but the operator usually keeps your commits:',
             'each one becomes a host commit with your message, so commit coherent steps with clear messages.',
         ]
-        received = [r for r in state.get('handoffs', []) if r.get('carried')]
-        if received:
-            last = received[-1]
-            lines.append(f'This workspace continues work handed over from {last["from"]} ({last["from_agent"]}); '
-                         f'see git log handoff/{last["from"]}.'
-                         + (f' Your previous state is in {last["saved_ref"]}.' if last.get('saved_ref') else ''))
     else:
         lines += [
             'Clone mode: commit completed work on a local VM branch; only commits are returned by review.',
             'Each commit is re-created on the host with your message, so write clear commit messages.',
             'The read-only source mount is an input; work in the private clone workspace.',
         ]
+    received = [r for r in state.get('handoffs', []) if r.get('carried')]
+    if received:
+        last = received[-1]
+        lines.append(f'This workspace continues work handed over from {last["from"]} ({last["from_agent"]}); '
+                     f'see git log handoff/{last["from"]}.'
+                     + (f' Your previous state is in {last["saved_ref"]}.' if last.get('saved_ref') else ''))
+        if state['mode'] == 'clone' and last.get('uncommitted_files'):
+            lines.append('Its uncommitted files were carried over uncommitted: commit them once checked, '
+                         'or the operator never reviews them.')
     if runner:
         lines += [
             'Use these configured development commands inside the VM, from the project workspace:',

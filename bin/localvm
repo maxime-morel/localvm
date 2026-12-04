@@ -41,6 +41,7 @@ the project's only active instance:
                         [--text-terminal|--fullscreen]
   handoff [TARGET] [AGENT] --from SOURCE
                         [--note none|generate] [--send] [--model M] [--effort E] [--port PORT]
+                        [--committed-only]
   review [NAME]         [--no-pager] [--squash]
   apply [NAME]          [--allow-control-files] [--ref BRANCH] [--replace] [--squash]
   destroy [NAME]        [--confirm NAME]
@@ -173,18 +174,20 @@ HELP
         ;;
         handoff) cat <<'HELP'
 localvm handoff [TARGET] [AGENT] --from SOURCE [--agent AGENT] [--note none|generate]
-                [--send] [--model M] [--effort E] [--port PORT]
+                [--send] [--model M] [--effort E] [--port PORT] [--committed-only]
 
 Hand the current work of SOURCE over to another instance, then open its agent in
 this terminal, as agent does. With AGENT and no TARGET: a new t<N> with that agent.
 A new TARGET needs AGENT; the same agent as SOURCE is allowed. An existing TARGET
 takes the work back: it keeps its agent and resumes its last conversation, and its
-own current work is first saved in its VM. Snapshot mode only; it needs a terminal.
+own current work is first saved in its VM. It needs a terminal.
 
 SOURCE is only read, and its agent session may stay open. Carried over: the commits
 of its current branch and its uncommitted files. Not carried: other branches, the
 stash, ignored files and data you copied in; use copy for those. The review of
-TARGET covers the work of both agents since the original import.
+TARGET covers the work of both agents. In clone mode, a new TARGET clones your
+checked-out branch, as agent does, and the uncommitted files stay unreviewed until
+an agent commits them.
 
   AGENT                 codex or claude: required for a new TARGET, checked for an existing one
   --agent AGENT         compatibility spelling of AGENT; do not combine both spellings
@@ -195,6 +198,7 @@ TARGET covers the work of both agents since the original import.
   --model M             the model for the first session (one word)
   --effort E            the reasoning effort for the first session, such as high
   --port PORT           host loopback port of a new TARGET
+  --committed-only      clone mode, a new TARGET: accept a dirty working tree
 
 Example: localvm handoff codex --from t1
 HELP
@@ -388,7 +392,7 @@ _localvm() {
         list) words='--names';;
         agent|start|handoff)
             if [[ $command == handoff ]]; then
-                words='--from --agent --note --send --model --effort --port'
+                words='--from --agent --note --send --model --effort --port --committed-only'
             else
                 words='--agent --commit --port --committed-only --prompt --resume --model --effort
                        --text-terminal --fullscreen'
@@ -467,7 +471,7 @@ main() {
         [init]='--namespace --mode' [list]='--names' [status]='--json'
         [prepare]='--agent --commit --port --committed-only'
         [agent]='--agent --commit --port --committed-only --prompt --resume --model --effort --text-terminal --fullscreen'
-        [handoff]='--from --agent --note --send --model --effort --port'
+        [handoff]='--from --agent --note --send --model --effort --port --committed-only'
         [review]='--no-pager --squash' [apply]='--allow-control-files --ref --replace --squash' [destroy]='--confirm')
     declare -A options=()
     while [[ $# -gt 0 ]]; do
@@ -581,7 +585,7 @@ main() {
     fi
     if [[ $action == handoff ]]; then
         helper resolve-handoff "$name" "$agent" "$source_value" "$([[ -n $port ]] && echo true || echo false)" \
-            > "$context_file"
+            "${options[--committed-only]:-false}" > "$context_file"
         mapfile -d '' -t resolved < "$context_file"
         [[ ${#resolved[@]} -eq 5 && ${resolved[3]} =~ ^[a-z0-9-]+$ ]] || fail 'incomplete handoff resolution'
         source_instance=${resolved[3]}
@@ -655,8 +659,8 @@ Then run: localvm serve $short"
             exec {source_fd}>&-
             source_fd=''
         fi
-        helper handoff-read "$source_instance" "$agent" "$port" "${options[--note]:-}" "${options[--send]:-}" \
-            "$model" "$effort"
+        helper handoff-read "$source_instance" "$agent" "$port" "${options[--committed-only]:-false}" \
+            "${options[--note]:-}" "${options[--send]:-}" "$model" "$effort"
         release_source
     fi
     if [[ $action == prepare || ( $action == agent && $new == new ) ]]; then
