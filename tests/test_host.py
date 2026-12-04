@@ -329,6 +329,23 @@ class LauncherTests(unittest.TestCase):
         with self.assertRaisesRegex(snapshot.Refusal, 'timed out'):
             dev.run([sys.executable, '-c', 'import time; time.sleep(10)'], timeout=0.05)
 
+    def test_noninteractive_commands_do_not_inherit_stdin(self):
+        # An open pipe that never ends, like a terminal: codex exec would wait on it.
+        read, write = os.pipe()
+        saved = os.dup(0)
+        os.dup2(read, 0)
+        try:
+            for capture in (True, False):
+                output = io.StringIO()
+                with patch('sys.stdout', output):
+                    result = dev.run([sys.executable, '-c', 'import os; print(os.readlink("/proc/self/fd/0"))'],
+                                     capture=capture)
+                self.assertEqual((result if capture else output.getvalue().encode()).strip(), b'/dev/null')
+        finally:
+            os.dup2(saved, 0)
+            for fd in (saved, read, write):
+                os.close(fd)
+
     def test_noninteractive_output_is_bounded_and_terminal_controls_escaped(self):
         output = io.StringIO()
         with patch('sys.stdout', output):
