@@ -64,8 +64,8 @@ def run(args, *, capture=True, timeout=60, cwd=None, interactive=False,
         code, output = result.returncode, b''
     else:
         # VM output is untrusted. Drain both pipes with a shared bound instead of
-        # buffering arbitrary agent output in the host process.
-        with subprocess.Popen(args, env=clean_env(), cwd=cwd or CONTROL_CWD,
+        # buffering arbitrary agent output in the host process. No stdin: codex exec waits for its end.
+        with subprocess.Popen(args, env=clean_env(), cwd=cwd or CONTROL_CWD, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
             chunks, total = [], 0
             decoders = {pipe: codecs.getincrementaldecoder('utf-8')('replace')
