@@ -120,8 +120,9 @@ def sbx(*args, **kwargs):
 
 def shell(state):
     """bash in the VM, in the agent's working directory. Its exit status is the operator's last
-    command (126 and 127 included), not a failure; only 125 means that sbx could not run it."""
-    args = ['sbx', '--no-input', 'exec', '-it', '-w', state['workdir'], state['name'], 'bash']
+    command (126 and 127 included), not a failure; only 125 means that sbx could not run it.
+    The image has no /usr/bin/pager, git's default."""
+    args = ['sbx', '--no-input', 'exec', '-it', '-e', 'PAGER=less', '-w', state['workdir'], state['name'], 'bash']
     code = subprocess.run(args, env=clean_env(), cwd=CONTROL_CWD).returncode
     if code == 125:
         raise CommandFailed(f'sbx exec failed (exit {code}); run sbx exec -it {state["name"]} sh in your terminal')

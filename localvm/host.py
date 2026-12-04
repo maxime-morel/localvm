@@ -26,7 +26,7 @@ import uuid
 # never the current directory or the project repository.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from localvm import agent_context, clone, copying, handoff, project, prompt, review, vm as dev  # noqa: E402
-from localvm.snapshot import Refusal, archive, git, operator_identity  # noqa: E402
+from localvm.snapshot import Refusal, archive, operator_identity  # noqa: E402
 
 PREPARE_OPTIONS = '--commit, --port or --committed-only'
 

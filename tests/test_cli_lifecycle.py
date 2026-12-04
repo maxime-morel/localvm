@@ -644,7 +644,13 @@ class BashLifecycleTests(unittest.TestCase):
                  'COMP_WORDS=(localvm handoff co); COMP_CWORD=2; _localvm; echo "${COMPREPLY[*]}"\n'
                  'COMP_WORDS=(localvm handoff codex --from ""); COMP_CWORD=4; _localvm; echo "${COMPREPLY[*]}"\n'
                  'COMP_WORDS=(localvm handoff codex --note g); COMP_CWORD=4; _localvm; echo "${COMPREPLY[*]}"\n'
-                 'COMP_WORDS=(localvm handoff codex --from t1 --s); COMP_CWORD=5; _localvm; echo "${COMPREPLY[*]}"\n')
+                 'COMP_WORDS=(localvm handoff codex --from t1 --s); COMP_CWORD=5; _localvm; echo "${COMPREPLY[*]}"\n'
+                 'COMP_WORDS=(localvm s); COMP_CWORD=1; _localvm; echo "${COMPREPLY[*]}"\n'
+                 'COMP_WORDS=(localvm ss); COMP_CWORD=1; _localvm; echo "${COMPREPLY[*]}"\n'
+                 'COMP_WORDS=(localvm help l); COMP_CWORD=2; _localvm; echo "${COMPREPLY[*]}"\n'
+                 'COMP_WORDS=(localvm ls); COMP_CWORD=1; _localvm; echo "${COMPREPLY[*]}"\n'
+                 'COMP_WORDS=(localvm c); COMP_CWORD=1; _localvm; echo "${COMPREPLY[*]}"\n'
+                 'COMP_WORDS=(localvm ""); COMP_CWORD=1; _localvm; echo "${COMPREPLY[*]}"\n')
         env = {**clean_env(), 'PATH': f'{fake}:{clean_env()["PATH"]}', 'LOG': str(log)}
         (self.root / 'copy-input').touch()
         out = subprocess.run(['/bin/bash', '-c', probe], capture_output=True, text=True, env=env,
@@ -665,6 +671,13 @@ class BashLifecycleTests(unittest.TestCase):
         self.assertEqual(out[12], 't1 t2')
         self.assertEqual(out[13], 'generate')
         self.assertEqual(out[14], '--send')
+        # An alias only when the typed word does not also start its command.
+        self.assertEqual(out[15].split(), ['status', 'shell', 'stop', 'serve', 'start'])
+        self.assertEqual(out[16], 'ssh')
+        self.assertEqual(out[17], 'list')
+        self.assertEqual(out[18], 'ls')
+        self.assertEqual(out[19].split(), ['config', 'completion', 'create', 'copy'])
+        self.assertFalse({'ls', 'cp', 'ssh', 'start'} & set(out[20].split()))
         self.assertEqual(log.read_text().splitlines(), ['list --names', '--config f.json list --names',
                                                        'list --names', 'list --names', 'list --names',
                                                        'list --names'])
