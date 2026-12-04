@@ -346,7 +346,7 @@ def edit(path: Path) -> None:
             print(f'{command[0]} could not run')
         answer = prompt.ask('Editor path (Enter: edit the file yourself): ')
         if not answer:
-            print(f'Edit {path} in another terminal, then press c.')
+            prompt.ask(f'Edit {path} in another terminal, then press Enter: ')
             return
         command = editor_command(user_path, answer)
         if not command:

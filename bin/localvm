@@ -44,7 +44,7 @@ Run it inside a Git repository. Its configuration is the file in
 
 Project commands:
   init [--namespace NS] [--mode snapshot|clone]  write a minimal configuration
-  config                                         validate it; show path, mode and binding
+  config [edit|--path]                           validate and show it; edit it; print its path
   doctor                                         check everything the first run needs
   init-policy                                    once, on an sbx install with no VM
   list [--names]                                 this project's instances
@@ -95,12 +95,22 @@ Example: localvm init --mode clone
 HELP
         ;;
         config) cat <<'HELP'
-localvm config
+localvm config [edit|--path]
 
 Validate the configuration and show its path, mode, namespace, state folder,
-binding hash, adapter and extra control paths.
+adapter, network profile and extra control paths.
 
-Example: localvm config
+An instance keeps the settings it was created with. A changed configuration
+applies to new instances, except review and adapter, read at each command, and
+the network destinations you add, granted at the next agent, handoff or create.
+A destination you remove stays granted to existing instances.
+
+  edit     open a copy in your editor ($LOCALVM_EDITOR, $VISUAL or $EDITOR), then
+           save it only if it is valid; namespace and repo cannot change while
+           instances exist. It needs a terminal.
+  --path   print only the configuration's path, for scripts
+
+Example: localvm config edit
 HELP
         ;;
         doctor) cat <<'HELP'
@@ -407,6 +417,7 @@ _localvm() {
                 [[ ${pair#*:} == "$cur"* ]] || words+=" ${pair%:*}"
             done;;
         init) words='--namespace --mode';;
+        config) words='edit --path';;
         list) words='--names';;
         agent|start|handoff)
             if [[ $command == handoff ]]; then
@@ -479,6 +490,8 @@ main() {
     elif $instance_command && [[ $action != agent && $action != handoff && $# -ge 1 && $1 != -* ]]; then
         name=$1; shift
     fi
+    config_edit=''
+    if [[ $action == config && ${1:-} == edit ]]; then config_edit=true; shift; fi
     if [[ $action == completion ]]; then
         [[ ${1:-} != --help && ${1:-} != -h ]] || { command_help completion; exit 0; }
         [[ $# -eq 1 && $1 == bash ]] || fail 'usage: localvm completion bash'
@@ -486,7 +499,7 @@ main() {
         exit 0
     fi
     declare -A accepted=(
-        [init]='--namespace --mode' [list]='--names' [status]='--json'
+        [init]='--namespace --mode' [config]='--path' [list]='--names' [status]='--json'
         [prepare]='--agent --commit --port --committed-only'
         [agent]='--agent --commit --port --committed-only --prompt --resume --model --effort --text-terminal --fullscreen'
         [handoff]='--from --agent --note --send --model --effort --port --committed-only'
@@ -513,12 +526,13 @@ main() {
             || fail "unexpected argument for $action: $option; see localvm help $action"
         [[ -z ${options[$option]+set} ]] || fail "duplicate $option"
         case "$option" in
-            --committed-only|--text-terminal|--fullscreen|--resume|--send|--no-pager|--squash|--allow-control-files|--replace|--json|--names)
+            --committed-only|--text-terminal|--fullscreen|--resume|--send|--no-pager|--squash|--allow-control-files|--replace|--json|--names|--path)
                 options[$option]=true; shift;;
             *) [[ $# -ge 2 ]] || fail "$option needs a value"; options[$option]=$2; shift 2;;
         esac
     done
     [[ -z $positional_agent || -z ${options[--agent]+set} ]] || fail 'use AGENT or --agent, not both'
+    [[ -z $config_edit || -z ${options[--path]:-} ]] || fail 'use config edit or config --path, not both'
     agent=${options[--agent]:-$positional_agent}
     commit=${options[--commit]:-HEAD}
     port=${options[--port]:-}
@@ -575,17 +589,17 @@ main() {
     trap 'rm -f -- "$context_file"' EXIT
     helper context > "$context_file"
     mapfile -d '' -t context < "$context_file"
-    [[ ${#context[@]} -eq 7 ]] || fail 'incomplete validated context'
+    [[ ${#context[@]} -eq 2 ]] || fail 'incomplete validated context'
     # Every later step uses the configuration that was validated here.
     config=${context[0]}
     state_root=${context[1]}
-    cpus=${context[2]}
-    memory=${context[3]}
-    guest_port=${context[4]}
-    mode=${context[5]}
-    repo=${context[6]}
     case "$action" in
-        config|list) helper "$action"; exit 0;;
+        config)
+            if [[ -n $config_edit ]]; then helper config edit
+            elif [[ -n ${options[--path]:-} ]]; then helper config --path
+            else helper config; fi
+            exit 0;;
+        list) helper list; exit 0;;
         init-policy)
             helper init-guard
             helper transport-global policy init deny-all
@@ -682,8 +696,8 @@ main() {
     read_fields() {
         helper fields > "$context_file"
         mapfile -d '' -t fields < "$context_file"
-        [[ ${#fields[@]} -eq 5 ]] || fail 'incomplete instance fields'
-        agent=${fields[0]}; phase=${fields[1]}; port=${fields[2]}; vm_id=${fields[3]}; kit=${fields[4]}
+        [[ ${#fields[@]} -eq 4 ]] || fail 'incomplete instance fields'
+        agent=${fields[0]}; phase=${fields[1]}; port=${fields[2]}; vm_id=${fields[3]}
     }
     read_fields
     if [[ ( -n ${options[--text-terminal]:-} || -n ${options[--fullscreen]:-} ) && $agent != codex ]]; then
@@ -692,11 +706,9 @@ main() {
     if [[ $action == create || $action == agent || $action == handoff ]]; then
         helper create-guard
         if [[ -z $vm_id ]]; then
-            create_args=(create --name "$instance")
-            if [[ $mode == clone ]]; then create_args+=(--clone); fi
-            create_args+=(--skills=off --static-mcp=none --cpus "$cpus" --memory "$memory"
-                          --publish "127.0.0.1:$port:$guest_port" "$kit")
-            if [[ $mode == clone ]]; then create_args+=("$repo"); fi
+            # The VM is created with the settings saved at prepare, whatever the configuration says now.
+            helper create-args > "$context_file"
+            mapfile -d '' -t create_args < "$context_file"
             helper transport "${create_args[@]}"
             helper record-created
         fi

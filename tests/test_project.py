@@ -1,11 +1,11 @@
-"""Configuration discovery, init, binding and the real Bash parser against real Git repositories."""
+"""Configuration discovery, init, editing and the real Bash parser against real Git repositories."""
 from contextlib import redirect_stderr
 import copy
-import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -91,17 +91,72 @@ class ConfigTests(unittest.TestCase):
                 project.init(fresh, '', 'snapshot')
         self.assertFalse((self.space.projects / 'fresh.json').exists())
 
-    def test_config_command_shows_path_mode_and_binding(self):
+    def test_config_command_shows_path_and_mode_and_config_path_prints_the_path_alone(self):
         outcome = self.cli('config')
         self.assertEqual(outcome.returncode, 0, outcome.stderr)
-        binding = project.load(self.path)['binding']
-        for value in (str(self.path), 'snapshot', binding):
+        for value in (str(self.path), 'snapshot'):
             self.assertIn(value, outcome.stdout)
+        self.assertEqual(self.cli('config', '--path').stdout, f'{self.path}\n')
+        refused = self.cli('config', 'edit', '--path')
+        self.assertIn('use config edit or config --path, not both', refused.stderr)
+        self.assertIn('config edit needs a terminal', self.cli('config', 'edit').stderr)
         explicit = self.space.root / 'explicit.json'
         explicit.write_text(json.dumps({**self.data, 'mode': 'clone'}))
         outcome = self.cli('--config', str(explicit), 'config', where=self.space.root)
         self.assertEqual(outcome.returncode, 0, outcome.stderr)
         self.assertIn('clone', outcome.stdout)
+
+    def edit_config(self, content=None):
+        """config edit in process, on a terminal, with an editor that writes CONTENT (None: no change)."""
+        command = 'true'
+        if content is not None:
+            source, editor = self.space.root / 'edited.json', self.space.root / 'editor'
+            source.write_text(content)
+            editor.write_text('#!/bin/sh\ncp "$1" "$2"\n')
+            editor.chmod(0o755)
+            command = shlex.join([str(editor), str(source)])
+        config = project.load(self.path)
+        environment = {'LOCALVM_EDITOR': command, 'LOCALVM_USER_PATH': '/usr/bin:/bin'}
+        with patch.dict(os.environ, environment), patch.object(host.prompt, 'interactive', return_value=True), \
+                patch('sys.stdout', io.StringIO()) as out:
+            host.edit_config(config, Path(config['state_root']))
+        return out.getvalue()
+
+    def test_config_edit_saves_only_a_valid_change_and_names_the_instances_that_keep_their_settings(self):
+        self.assertEqual(self.cli('prepare', 't1', '--agent', 'codex').returncode, 0)
+        copy = self.path.with_name('fixture.json.edit')
+        original = self.path.read_text()
+        self.assertEqual(self.edit_config(), f'no change: {self.path}\n')
+        self.assertFalse(copy.exists())
+        with self.assertRaisesRegex(Refusal, f'unsupported project configuration version; your edit is kept in {copy}'):
+            self.edit_config(json.dumps({**self.data, 'version': 2}))
+        self.assertEqual(self.path.read_text(), original)
+        self.assertEqual(oct(copy.stat().st_mode & 0o777), '0o600')
+        output = self.edit_config(json.dumps({**self.data, 'resources': {'cpus': 4, 'memory': '8g'}}))
+        self.assertIn(f'editing the copy kept from the last edit: {copy}', output)
+        self.assertIn(f'saved: {self.path}\nt1 keeps its creation settings; review, adapter and new network '
+                      'destinations apply now\n', output)
+        self.assertFalse(copy.exists())
+        self.assertEqual(project.load(self.path)['resources'], {'cpus': 4, 'memory': '8g'})
+        self.assertEqual(project.read_state(project.load(self.path), 'fixture-t1')[1]['resources'],
+                         self.data['resources'])
+
+    def test_config_edit_refuses_a_namespace_or_repo_change_while_instances_exist(self):
+        self.assertEqual(self.cli('prepare', 't1', '--agent', 'codex').returncode, 0)
+        original = self.path.read_text()
+        other = make_repo(self.space.root / 'other repo')
+        for change in ({'namespace': 'renamed'}, {'repo': str(other)}):
+            with self.subTest(change=change):
+                with self.assertRaisesRegex(Refusal, r'namespace and repo cannot change while instances exist \(t1\)'):
+                    self.edit_config(json.dumps({**self.data, **change}))
+                self.assertEqual(self.path.read_text(), original)
+                self.path.with_name('fixture.json.edit').unlink()
+        directory, state = project.read_state(project.load(self.path), 'fixture-t1')
+        dev.save(directory, {**state, 'phase': 'removed'})
+        renamed = self.path.with_name('renamed.json')
+        self.assertEqual(self.edit_config(json.dumps({**self.data, 'namespace': 'renamed'})), f'saved: {renamed}\n')
+        self.assertFalse(self.path.exists())
+        self.assertEqual(project.discover(self.repo), renamed)
 
     def test_unknown_keys_and_duplicate_keys_refused(self):
         for key in ('egress', 'mounts', 'settings', 'host_command', 'secrets', 'state_root'):
@@ -128,17 +183,12 @@ class ConfigTests(unittest.TestCase):
                 with self.assertRaises(Refusal):
                     project.load(self.path)
 
-    def test_review_control_paths_is_optional_validated_like_network_and_bound(self):
-        original = project.load(self.path)['binding']
+    def test_review_control_paths_is_optional_and_validated_like_network(self):
         accepted = ['Deploy.sh', 'scripts/', 'tools/ci/', 'release notes.md', *[f'extra{i}' for i in range(60)]]
         self.path.write_text(json.dumps({**self.data, 'review': {'control_paths': accepted}}))
-        bound = project.load(self.path)['binding']
-        self.assertNotEqual(bound, original)
         outcome = self.cli('config')
         self.assertEqual(outcome.returncode, 0, outcome.stderr)
         self.assertIn('controls:  Deploy.sh, scripts/, tools/ci/', outcome.stdout)
-        self.path.write_text(json.dumps({**self.data, 'review': {'control_paths': accepted[:3]}}))
-        self.assertNotEqual(project.load(self.path)['binding'], bound)
         refused = [['*.sh'], ['scripts/*'], ['build[12].sh'], ['{a,b}'], ['!keep'], ['back\\slash'],
                    ['/scripts/'], ['tools/ci'], ['../up/'], ['./'], ['a/./b/'], ['a//b/'], [''], [' '],
                    ['bad\nname'], ['x' * 256], ['Rakefile', 'rakefile'], ['ci/', 'ci/'],
@@ -158,25 +208,15 @@ class ConfigTests(unittest.TestCase):
                 with self.assertRaises(Refusal):
                     project.load(self.path)
         self.path.write_text(json.dumps(self.data))
-        self.assertEqual(project.load(self.path)['binding'], original)
         self.assertIn('built-in list only', self.cli('config').stdout)
 
-    def test_binding_covers_mode_adapter_ports_resources_and_repo_and_symlinks_refused(self):
-        original = project.load(self.path)['binding']
-        other = make_repo(self.space.root / 'other repo')
-        for key, value in [('mode', 'clone'), ('namespace', 'other'), ('resources', {'cpus': 3, 'memory': '2g'}),
-                           ('network', ['registry-1.docker.io:443', 'pypi.org:443']), ('repo', str(other)),
-                           ('ports', {'guest': 9011, 'min': 22110, 'max': 22199})]:
-            with self.subTest(key=key):
-                self.path.write_text(json.dumps({**self.data, key: value}))
-                self.assertNotEqual(project.load(self.path)['binding'], original)
-        self.path.write_text(json.dumps(self.data))
+    def test_a_linked_configuration_is_refused(self):
         linked = self.space.root / 'linked.json'
         linked.symlink_to(self.path)
         with self.assertRaisesRegex(Refusal, 'symlink'):
             project.load(linked)
 
-    def test_real_bash_prepare_from_the_repository_binds_state_to_the_configuration(self):
+    def test_an_instance_keeps_its_creation_settings_when_the_configuration_changes(self):
         outcome = self.cli('prepare', 'fixture-codex', '--agent', 'codex')
         self.assertEqual(outcome.returncode, 0, outcome.stderr)
         self.assertIn('port 22010', outcome.stdout)
@@ -186,15 +226,26 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(state['source_commit'], git(self.repo, 'rev-parse', 'HEAD').decode().strip())
         self.assertEqual((state['mode'], state['workdir']), ('snapshot', dev.SNAPSHOT_WORK))
         self.assertIn('code.txt', state['files'])
-        self.assertEqual(state['adapter'], self.data['adapter'])
-        self.assertEqual(self.cli('status', 'fixture-codex').returncode, 0)
+        self.assertEqual(state['kit'], 'docker.io/sbx/codex:latest')
+        # The adapter is read from the configuration at each command, never from the state.
+        self.assertNotIn('adapter', state)
+        create = host.expected_create(state)
         second = self.cli('prepare', 'fixture-second', '--agent', 'claude')
         self.assertIn('port 22011', second.stdout)
         self.assertEqual(self.cli('list', '--names').stdout.split(), ['codex', 'second'])
-        self.path.write_text(json.dumps({**self.data, 'mode': 'clone'}))
-        refused = self.cli('status', 'fixture-codex')
-        self.assertNotEqual(refused.returncode, 0)
-        self.assertIn('restore the previous configuration', refused.stderr)
+        changes = {'mode': 'clone', 'agents': {'claude': 'docker.io/sbx/claude:latest'},
+                   'resources': {'cpus': 4, 'memory': '8g'}, 'ports': {'guest': 8080, 'min': 23010, 'max': 23099},
+                   'network_mode': 'open', 'review': {'squash': True},
+                   'adapter': {**self.data['adapter'], 'build': ['make']}}
+        self.path.write_text(json.dumps({**self.data, **changes}))
+        status = self.cli('status', 'fixture-codex')
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertIn('network  restricted', status.stdout)
+        self.assertIn('-> guest 9010', status.stdout)
+        self.assertEqual(host.expected_create(project.read_state(config, 'fixture-codex')[1]), create)
+        self.assertEqual(create[-5:], ['--memory', '2g', '--publish', '127.0.0.1:22010:9010',
+                                       'docker.io/sbx/codex:latest'])
+        self.assertNotIn('older configuration', self.cli('list').stdout)
         self.assertTrue((directory / 'source.tar').is_file())
 
     def test_an_unknown_mode_is_refused_with_the_valid_ones(self):
@@ -204,15 +255,11 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(str(error.exception), 'mode must be "snapshot" or "clone"')
         self.assertIn('mode must be "snapshot" or "clone"', self.cli('config').stderr)
 
-    def test_the_adapter_is_optional_and_a_configuration_with_one_keeps_its_binding(self):
-        config = project.load(self.path)
-        unvalidated = {k: v for k, v in config.items() if k not in ('binding', 'config', 'state_root')}
-        # The binding is the hash of the validated keys, exactly as before the adapter became optional.
-        self.assertEqual(config['binding'], hashlib.sha256(json.dumps(unvalidated, sort_keys=True).encode()).hexdigest())
+    def test_the_adapter_is_optional(self):
+        self.assertEqual(project.load(self.path)['adapter'], self.data['adapter'])
         bare = {k: v for k, v in self.data.items() if k != 'adapter'}
         self.path.write_text(json.dumps(bare))
         self.assertNotIn('adapter', project.load(self.path))
-        self.assertNotEqual(project.load(self.path)['binding'], config['binding'])
         self.assertIn('adapter:   none', self.cli('config').stdout)
         refused = self.cli('build', 't1')
         self.assertIn(f'no adapter in {self.path}; see docs/configuration.md', refused.stderr)
@@ -225,17 +272,15 @@ class ConfigTests(unittest.TestCase):
         config = project.load(project.init(self.repo, '', 'snapshot'))
         self.assertEqual((config['network'], config.get('adapter'), config['mode']), ([], None, 'snapshot'))
 
-    def test_network_profiles_are_optional_bound_to_state_and_udp_requires_open(self):
-        old = project.load(self.path)
-        self.assertNotIn('network_mode', old)
+    def test_network_profiles_are_optional_fixed_at_creation_and_udp_requires_open(self):
+        self.assertNotIn('network_mode', project.load(self.path))
         self.assertEqual(self.cli('prepare', 't1', '--agent', 'codex').returncode, 0)
-        for data in ({'network_mode': 'open'}, {'network_mode': 'restricted'},
-                     {'network_mode': 'open', 'network_udp': True}):
-            self.path.write_text(json.dumps({**self.data, **data}))
-            config = project.load(self.path)
-            self.assertNotEqual(config['binding'], old['binding'])
-            with self.assertRaisesRegex(Refusal, 'another configuration'):
-                project.read_state(config, 'fixture-t1')
+        self.path.write_text(json.dumps({**self.data, 'network_mode': 'open', 'network_udp': True}))
+        config = project.load(self.path)
+        self.assertNotIn('network_mode', project.read_state(config, 'fixture-t1')[1])
+        self.assertEqual(self.cli('prepare', 't2', '--agent', 'codex').returncode, 0)
+        state = project.read_state(config, 'fixture-t2')[1]
+        self.assertEqual((state['network_mode'], state['network_udp']), ('open', True))
         for data in ({'network_mode': 'allow-all'}, {'network_mode': []}, {'network_udp': True},
                      {'network_mode': 'open', 'network_udp': 'true'}):
             with self.subTest(data=data):
@@ -328,13 +373,12 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(host.resolve(config, root, 'agent', 't3', 'codex', False),
                          ('fixture-t3', 't3', 'new'))
 
-    def test_removed_states_of_an_older_configuration_do_not_break_list(self):
+    def test_removed_states_with_unknown_values_do_not_break_list(self):
         root = Path(project.load(self.path)['state_root'])
         project.private(root)
         (root / 'fixture-old').mkdir()
         (root / 'fixture-old/state.json').write_text(json.dumps(
-            {'name': 'fixture-old', 'phase': 'removed', 'mode': 'unknown', 'agent': 'claude', 'port': 22010,
-             'project_binding': 'older'}))
+            {'name': 'fixture-old', 'phase': 'removed', 'mode': 'unknown', 'agent': 'claude', 'port': 22010}))
         with patch.object(dev, 'listing', return_value={}), patch('sys.stdout', io.StringIO()) as out:
             host.list_instances(project.load(self.path), root)
         self.assertEqual(out.getvalue().splitlines()[1].split()[:3], ['old', 'removed', 'unknown'])
@@ -356,27 +400,28 @@ class ConfigTests(unittest.TestCase):
         self.assertFalse(marker.exists())
 
     def test_transport_cannot_mutate_foreign_name_or_publish_another_port(self):
-        config = project.load(self.path)
-        state = {'name': 'fixture-owned', 'agent': 'codex', 'port': 22010, 'mode': 'snapshot', 'repo': str(self.repo)}
+        state = {'name': 'fixture-owned', 'agent': 'codex', 'kit': 'docker.io/sbx/codex:latest', 'port': 22010,
+                 'guest_port': 9010, 'resources': {'cpus': 2, 'memory': '2g'}, 'mode': 'snapshot',
+                 'repo': str(self.repo)}
         for args in (['stop', 'fixture-foreign'], ['rm', '--force', 'demo-other'],
                      ['run', '-d', '--name', 'fixture-owned', '--mount', '/private:/private'],
                      ['create', '--name', 'fixture-owned', '--publish', '0.0.0.0:22010:9010'],
-                     host.expected_create(config, {**state, 'mode': 'clone'})):
+                     host.expected_create({**state, 'mode': 'clone'})):
             with self.assertRaisesRegex(Refusal, 'transport arguments'):
-                host.transport_arguments(config, state, args)
-        host.transport_arguments(config, state, ['stop', 'fixture-owned'])
+                host.transport_arguments(state, args)
+        host.transport_arguments(state, ['stop', 'fixture-owned'])
         clone_state = {**state, 'mode': 'clone'}
-        argv = host.expected_create(config, clone_state)
+        argv = host.expected_create(clone_state)
         self.assertEqual(argv[3], '--clone')
         self.assertEqual(argv[-1], str(self.repo))
-        host.transport_arguments(config, clone_state, argv)
+        host.transport_arguments(clone_state, argv)
 
     def test_creation_intent_survives_timeout_and_prepared_state_cannot_adopt(self):
         result = self.cli('prepare', 'fixture-partial', '--agent', 'codex')
         self.assertEqual(result.returncode, 0, result.stderr)
         config = project.load(self.path)
         directory, original = project.read_state(config, 'fixture-partial')
-        argv = host.expected_create(config, original)
+        argv = host.expected_create(original)
         with patch.object(dev, 'CONTROL_CWD'), patch.object(dev, 'names', return_value=[]), \
                 patch.object(dev, 'sbx', side_effect=subprocess.TimeoutExpired('sbx', 900)):
             with self.assertRaises(subprocess.TimeoutExpired):
@@ -409,7 +454,7 @@ class ConfigTests(unittest.TestCase):
             with self.subTest(case=case):
                 name = f'fixture-failed{index}'
                 self.assertEqual(self.cli('prepare', name, '--agent', 'codex').returncode, 0)
-                argv = host.expected_create(config, project.read_state(config, name)[1])
+                argv = host.expected_create(project.read_state(config, name)[1])
                 listed = after if isinstance(after, Exception) else after(name)
                 with patch.object(dev, 'CONTROL_CWD'), patch.object(dev, 'names', side_effect=[[], listed]), \
                         patch.object(dev, 'sbx', side_effect=error), redirect_stderr(io.StringIO()) as err:

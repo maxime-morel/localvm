@@ -57,19 +57,18 @@ def init_guard():
         raise Refusal('init-policy requires NO existing sbx instances; settings left intact')
 
 
-def expected_create(config, state):
+def expected_create(state):
     argv = ['create', '--name', state['name'], *(['--clone'] if state['mode'] == 'clone' else []),
             '--skills=off', '--static-mcp=none',
-            '--cpus', str(config['resources']['cpus']), '--memory', config['resources']['memory'],
-            '--publish', f"127.0.0.1:{state['port']}:{config['ports']['guest']}",
-            config['agents'][state['agent']]]
+            '--cpus', str(state['resources']['cpus']), '--memory', state['resources']['memory'],
+            '--publish', f"127.0.0.1:{state['port']}:{state['guest_port']}", state['kit']]
     return argv + ([state['repo']] if state['mode'] == 'clone' else [])
 
 
-def transport_arguments(config, state, args):
+def transport_arguments(state, args):
     """Bind even private transport calls to this exact instance and fixed options."""
     instance = state['name']
-    if args not in (expected_create(config, state), ['run', '-d', '--name', instance],
+    if args not in (expected_create(state), ['run', '-d', '--name', instance],
                     ['stop', instance], ['rm', '--force', instance]):
         raise Refusal('transport arguments differ from this project instance/envelope')
 
@@ -179,7 +178,6 @@ def resolve(config, root, action, value, agent, prepare_given):
     state_file = directory / 'state.json'
     project.no_links(state_file)
     exists = state_file.exists()
-    # Read without the binding check: a removed instance of an older configuration is still removed.
     if exists and action != 'status' and json.loads(state_file.read_text()).get('phase') == 'removed':
         raise Refusal(f'{short} was destroyed, and names are never reused; '
                       'start a new one with: localvm agent codex (or claude)')
@@ -227,11 +225,17 @@ def resolve_handoff(config, root, value, agent, source_value, port_given, commit
         if not agent:
             raise Refusal(f'{short} has no state yet; name its agent: '
                           f'localvm handoff {short} codex --from {source_short} (or claude)')
+        if state['mode'] != config['mode']:
+            raise Refusal(f'{source_short} is in {state["mode"]} mode and new instances in {config["mode"]} '
+                          'mode; a handoff stays within one mode')
         return target, short, 'new', source, source_short
     if json.loads((root / target / 'state.json').read_text()).get('phase') == 'removed':
         raise Refusal(f'{short} was destroyed, and names are never reused; '
                       f'hand over to a new instance with: localvm handoff {agent or "codex"} --from {source_short}')
     _, existing = project.read_state(config, target)
+    if existing['mode'] != state['mode']:
+        raise Refusal(f'{source_short} is in {state["mode"]} mode and {short} in {existing["mode"]} mode; '
+                      'a handoff stays within one mode')
     if agent and agent != existing['agent']:
         raise Refusal(f'{short} uses {existing["agent"]}; its agent is fixed at creation; run localvm handoff '
                       f'{short} --from {source_short}, or hand over to a new instance with: localvm handoff '
@@ -256,10 +260,10 @@ def prepare(config, directory, instance, agent, revision, port, committed_only):
 
 
 def initial_state(config, instance, agent, port) -> dict:
-    state = {'schema': 1, 'name': instance, 'mode': config['mode'], 'agent': agent, 'port': port,
-             'guest_port': config['ports']['guest'], 'project_binding': config['binding'],
-             'repo': config['repo'], 'adapter': config.get('adapter'), 'resources': config['resources'],
-             'network': config['network'], 'phase': 'prepared', 'owner': str(uuid.uuid4())}
+    state = {'schema': 1, 'name': instance, 'mode': config['mode'], 'agent': agent, 'kit': config['agents'][agent],
+             'port': port, 'guest_port': config['ports']['guest'], 'repo': config['repo'],
+             'resources': config['resources'], 'network': config['network'], 'phase': 'prepared',
+             'owner': str(uuid.uuid4())}
     for key in ('network_mode', 'network_udp'):
         if key in config:
             state[key] = config[key]
@@ -521,7 +525,7 @@ def status(config, directory, state, as_json):
                           'network_mode': state.get('network_mode', 'restricted'),
                           'network_udp': state.get('network_udp', False),
                           'phase': state['phase'], 'port': state['port'], 'source_commit': state['source_commit'],
-                          'project_binding': state['project_binding'], 'id': state.get('id'),
+                          'id': state.get('id'),
                           'state': info.get('state'), 'sessions': info.get('sessions')}, indent=2))
         return
     print('\n'.join(status_lines(config, state, info, targets)))
@@ -545,8 +549,6 @@ def list_instances(config, root):
             status_text = 'foreign'
         else:
             status_text = str(entry.get('status'))
-        if state.get('project_binding') != config['binding']:
-            status_text += ' (older configuration)'
         name = project.short(config, str(state.get('name', '?')))
         agent = str(state.get('agent', '?'))
         if received := handoff.received_from(state)[-1:]:
@@ -661,7 +663,7 @@ def print_init(path):
     config = project.load(path)
     print(f'wrote {path}\n'
           f'  repo {config["repo"]}, namespace {config["namespace"]}, mode {config["mode"]}\n'
-          'It is minimal. Edit it for your project when you need to:\n'
+          'It is minimal. Edit it for your project with localvm config edit when you need to:\n'
           '  ports.guest     the port your service listens on inside the VM (8080)\n'
           f'  ports.min/max   host loopback ports, {config["ports"]["min"]}–{config["ports"]["max"]}: '
           'a range no other project uses\n'
@@ -670,14 +672,50 @@ def print_init(path):
     print('\n'.join(prompt.next_lines('localvm doctor', 'localvm agent codex    # or claude')))
 
 
+def edit_config(config, root):
+    """Edit a copy of the configuration and replace the file only with a valid result."""
+    path = Path(config['config'])
+    copy = path.with_name(path.name + '.edit')
+    if not prompt.interactive():
+        raise Refusal(f'config edit needs a terminal; edit {path} yourself, then run localvm config')
+    project.no_links(copy)
+    if copy.exists():
+        print(f'editing the copy kept from the last edit: {copy} (remove it to start over)')
+    else:
+        handoff.write_private(copy, path.read_bytes())
+    handoff.edit(copy)
+    if copy.read_bytes() == path.read_bytes():
+        copy.unlink()
+        print(f'no change: {path}')
+        return
+    try:
+        edited = project.load(copy)
+    except Refusal as exc:
+        raise Refusal(f'{exc}; your edit is kept in {copy}') from None
+    live = [project.short(config, name) for name in active(root)]
+    if live and (edited['namespace'], edited['repo']) != (config['namespace'], config['repo']):
+        raise Refusal(f'namespace and repo cannot change while instances exist ({", ".join(live)}); destroy them '
+                      f'first; your edit is kept in {copy}')
+    # The file name is the namespace; a file given with --config keeps its own name.
+    target = path.with_name(edited['namespace'] + '.json') if path.stem == config['namespace'] else path
+    if target != path and target.exists():
+        raise Refusal(f'{target} already exists; choose another namespace; your edit is kept in {copy}')
+    copy.replace(target)
+    if target != path:
+        path.unlink()
+    print(f'saved: {target}')
+    if live:
+        print(f'{", ".join(live)} {"keeps its" if len(live) == 1 else "keep their"} creation settings; review, '
+              'adapter and new network destinations apply now')
+
+
 PROJECT_OPERATIONS = {'context', 'config', 'init-guard', 'init-settings', 'transport-global', 'list', 'resolve',
                       'resolve-handoff', 'copy-name'}
 
 
 def project_operation(config, root, operation, args):
     if operation == 'context':
-        emit(config['config'], root, config['resources']['cpus'], config['resources']['memory'],
-             config['ports']['guest'], config['mode'], config['repo'])
+        emit(config['config'], root)
     elif operation == 'resolve':
         action, value, agent, prepare_given = args
         emit(*resolve(config, root, action, value, agent, prepare_given == 'true'))
@@ -686,10 +724,14 @@ def project_operation(config, root, operation, args):
         emit(*resolve_handoff(config, root, value, agent, source, port_given == 'true', committed_only == 'true'))
     elif operation == 'copy-name':
         emit(copying.selector(*args))
+    elif operation == 'config' and args == ['edit']:
+        edit_config(config, root)
+    elif operation == 'config' and args == ['--path']:
+        print(config['config'])
     elif operation == 'config':
         adapter = 'build, test, serve, health' if config.get('adapter') else 'none (build|test|serve|health refused)'
         print(f'config:    {config["config"]}\nrepo:      {config["repo"]}\nmode:      {config["mode"]}\n'
-              f'namespace: {config["namespace"]}\nstate:     {root}\nbinding:   {config["binding"]}\n'
+              f'namespace: {config["namespace"]}\nstate:     {root}\n'
               f'adapter:   {adapter}\n'
               f'network:   {config.get("network_mode", "restricted")}'
               f'{" (TCP + UDP)" if config.get("network_udp") else " (TCP)"}\n'
@@ -746,7 +788,9 @@ def apply_operation(config, directory, state, allow_controls, ref, replace, squa
 def instance_operation(config, directory, state, operation, args):
     instance = state['name']
     if operation == 'fields':
-        emit(state['agent'], state['phase'], state['port'], state.get('id', ''), config['agents'][state['agent']])
+        emit(state['agent'], state['phase'], state['port'], state.get('id', ''))
+    elif operation == 'create-args':
+        emit(*expected_create(state))
     elif operation == 'create-guard':
         facts = dev.create_guard(directory, state)
         if not state.get('id'):
@@ -755,7 +799,7 @@ def instance_operation(config, directory, state, operation, args):
             state['host_engine'] = facts['host_engine']
             dev.save(directory, state)
     elif operation == 'transport':
-        transport_arguments(config, state, args)
+        transport_arguments(state, args)
         if args[0] == 'create':
             if state.get('id') or instance in dev.names() or state['phase'] != 'prepared':
                 raise Refusal('name already owned or foreign; no creation/adoption')
@@ -790,6 +834,9 @@ def instance_operation(config, directory, state, operation, args):
     elif operation == 'network':
         dev.owned(directory, state)
         dev.policy_check(state)
+        # Destinations added to the configuration reach existing instances; removed ones stay granted.
+        state['network'] += [entry for entry in config['network'] if entry not in state['network']]
+        dev.save(directory, state)
         dev.sync_network(state)
     elif operation == 'envelope':
         if state['phase'] == 'prepared':
@@ -818,7 +865,7 @@ def instance_operation(config, directory, state, operation, args):
             raise Refusal('engine check needs a created VM')
         if config.get('adapter'):
             dev.credentials_check(state)
-            line = engine_line(dev.development(state, 'engine', capture=True))
+            line = engine_line(dev.development(state, config['adapter'], 'engine', capture=True))
             if args == ['report']:
                 print(line)
     elif operation == 'development':
@@ -831,9 +878,9 @@ def instance_operation(config, directory, state, operation, args):
             raise Refusal(f'no adapter in {config["config"]}; see docs/configuration.md')
         dev.credentials_check(state)
         if args[0] == 'engine':
-            print(engine_line(dev.development(state, 'engine', capture=True)))
+            print(engine_line(dev.development(state, config['adapter'], 'engine', capture=True)))
         else:
-            dev.development(state, args[0])
+            dev.development(state, config['adapter'], args[0])
     elif operation == 'copy':
         if state['phase'] != 'ready':
             raise Refusal('copy needs a ready instance; run localvm create first')
@@ -850,7 +897,7 @@ def instance_operation(config, directory, state, operation, args):
         # After a handoff, its first session's choices win; they are used once.
         once = handoff.session_once(directory, state)
         # bin/localvm refused already, before preparing anything, without a terminal.
-        with agent_context.session(directory, state) as context:
+        with agent_context.session(directory, state, config.get('adapter')) as context:
             launch = agent_context.launch(state['agent'], context, extra,
                                           resume=once.get('resume') or resume == 'true',
                                           model=once.get('model') or model, effort=once.get('effort') or effort,

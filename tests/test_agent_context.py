@@ -79,7 +79,6 @@ class AgentContextTests(unittest.TestCase):
         adapter = {'kind': 'commands', **{action: [sys.executable, '-c',
                    'from pathlib import Path;Path("preview-marker").write_text("fresh")']
                    for action in ('build', 'test', 'serve', 'health')}}
-        state = {**self.state, 'adapter': adapter}
 
         def guest(state, *args, **kwargs):
             if args[0] == 'mktemp': return str(remote).encode()
@@ -91,7 +90,7 @@ class AgentContextTests(unittest.TestCase):
             shutil.copyfile(args[1], args[2].split(':', 1)[1])
 
         with patch.object(vm, 'guest', side_effect=guest), patch.object(vm, 'sbx', side_effect=sbx):
-            with agent_context.session(self.root, state) as args:
+            with agent_context.session(self.root, self.state, adapter) as args:
                 text = tomllib.loads(args[1])['developer_instructions']
                 self.assertIn(f'python3 {remote}/dev.py serve', text)
                 self.assertIn('UID=', text)
@@ -109,7 +108,7 @@ class AgentContextTests(unittest.TestCase):
     def test_untrusted_staging_path_is_never_used_or_removed(self):
         with patch.object(vm, 'guest', return_value=b'/tmp/../../unsafe') as guest, patch.object(vm, 'sbx') as sbx:
             with self.assertRaisesRegex(Refusal, 'unrecognized guest session'):
-                with agent_context.session(self.root, {**self.state, 'adapter': {'kind': 'commands'}}):
+                with agent_context.session(self.root, self.state, {'kind': 'commands'}):
                     pass
             self.assertEqual(guest.call_count, 1)
             sbx.assert_not_called()
