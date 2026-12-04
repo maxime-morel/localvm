@@ -707,7 +707,8 @@ class StatusTests(unittest.TestCase):
         sbx.assert_not_called()
         self.assertEqual(set(json.loads(out.getvalue())), {'name', 'mode', 'agent', 'phase', 'port', 'source_commit',
                                                            'project_binding', 'id', 'state', 'sessions',
-                                                           'network_mode', 'network_udp'})
+                                                           'network_mode', 'network_udp', 'lineage',
+                                                           'handed_over_to'})
         self.assertEqual(json.loads(out.getvalue())['network_mode'], 'restricted')
 
 

@@ -32,6 +32,12 @@ def instructions(state, runner=''):
             'Both committed and uncommitted workspace edits are included in snapshot review.',
             'A guest commit is fine, but does not apply anything on the host.',
         ]
+        received = [r for r in state.get('handoffs', []) if r.get('carried')]
+        if received:
+            last = received[-1]
+            lines.append(f'This workspace continues work handed over from {last["from"]} ({last["from_agent"]}); '
+                         f'see git log handoff/{last["from"]}.'
+                         + (f' Your previous state is in {last["saved_ref"]}.' if last.get('saved_ref') else ''))
     else:
         lines += [
             'Clone mode: commit completed work on a local VM branch; only commits are returned by review.',
@@ -60,6 +66,30 @@ def arguments(agent, text):
         # JSON string escaping is valid TOML basic-string escaping, passed as a literal argv value.
         return ['-c', 'developer_instructions=' + json.dumps(text, ensure_ascii=False)]
     return ['--append-system-prompt', text]
+
+
+# One word each: no CLI lists its models reliably, so the agent itself refuses an unknown value.
+MODEL = re.compile(r'[A-Za-z0-9._:-]{1,64}')
+EFFORT = re.compile(r'[a-z]{1,16}')
+
+
+def launch(agent, context, extra, *, resume=False, model='', effort='', message=None):
+    """The arguments after the kit's own command, which already holds the bypass flag.
+
+    Codex resumes through its `resume --last` subcommand, which takes the other options after it.
+    """
+    if model and not MODEL.fullmatch(model):
+        raise Refusal('the model must be one word of letters, digits, ".", "_", ":" or "-"')
+    if effort and not EFFORT.fullmatch(effort):
+        raise Refusal('the effort must be one lowercase word, such as high')
+    if agent == 'codex':
+        options = [*(['-m', model] if model else []),
+                   *(['-c', f'model_reasoning_effort="{effort}"'] if effort else [])]
+        start = ['resume', '--last'] if resume else []
+    else:
+        options = [*(['--model', model] if model else []), *(['--effort', effort] if effort else [])]
+        start = ['--continue'] if resume else []
+    return [*start, *context, *extra, *options, *([] if message is None else ['--', message])]
 
 
 @contextlib.contextmanager

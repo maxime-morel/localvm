@@ -8,12 +8,14 @@
 # https://github.com/maxime-morel/localvm
 set -euo pipefail
 umask 077
+# Kept only to find the operator's editor (handoff); everything else uses the fixed PATH.
+export LOCALVM_USER_PATH=${PATH-}
 export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 
 fail() { printf 'refused: %s\n' "$*" >&2; exit 2; }
 
 PROJECT_COMMANDS='init config doctor init-policy list completion help'
-INSTANCE_COMMANDS='agent review apply destroy status shell stop prepare create engine build test serve health agent-smoke copy'
+INSTANCE_COMMANDS='agent handoff review apply destroy status shell stop prepare create engine build test serve health agent-smoke copy'
 
 usage() {
     cat <<'USAGE'
@@ -35,7 +37,10 @@ Project commands:
 Instance commands. NAME is short (t1) or full (<namespace>-t1); without NAME,
 the project's only active instance:
   agent [NAME] [AGENT]  [--commit REF] [--port PORT] [--committed-only]
-                        [--prompt TEXT] [--text-terminal|--fullscreen]
+                        [--prompt TEXT] [--resume] [--model M] [--effort E]
+                        [--text-terminal|--fullscreen]
+  handoff [TARGET] [AGENT] --from SOURCE
+                        [--note none|generate] [--send] [--model M] [--effort E] [--port PORT]
   review [NAME]         [--no-pager]
   apply [NAME]          [--allow-control-files] [--ref BRANCH] [--replace]
   destroy [NAME]        [--confirm NAME]
@@ -132,7 +137,8 @@ HELP
         ;;
         agent|start) cat <<'HELP'
 localvm agent [NAME] [AGENT] [--commit REF] [--port PORT] [--committed-only]
-                           [--prompt TEXT] [--text-terminal|--fullscreen]
+                           [--prompt TEXT] [--resume] [--model M] [--effort E]
+                           [--text-terminal|--fullscreen]
 
 Open the agent in the VM, in this terminal. When NAME has no state yet, agent
 first prepares it (AGENT is then required) and creates its VM. Without NAME:
@@ -156,10 +162,41 @@ start is a compatibility alias for agent.
   --port PORT       host loopback port (default: the first free one of the range)
   --committed-only  accept a dirty working tree; only the commit is used
   --prompt TEXT     first message to the agent
+  --resume          continue the instance's last conversation (an existing instance only)
+  --model M         the model for this session, as the agent's CLI names it (one word)
+  --effort E        the reasoning effort for this session, such as low, medium or high
   --text-terminal   Codex only: explicit spelling of the default scrollback mode
   --fullscreen      Codex only: opt into the alternate-screen interface instead
 
 Example: localvm agent codex
+HELP
+        ;;
+        handoff) cat <<'HELP'
+localvm handoff [TARGET] [AGENT] --from SOURCE [--agent AGENT] [--note none|generate]
+                [--send] [--model M] [--effort E] [--port PORT]
+
+Hand the current work of SOURCE over to another instance, then open its agent in
+this terminal, as agent does. With AGENT and no TARGET: a new t<N> with that agent.
+A new TARGET needs AGENT; the same agent as SOURCE is allowed. An existing TARGET
+takes the work back: it keeps its agent and resumes its last conversation, and its
+own current work is first saved in its VM. Snapshot mode only; it needs a terminal.
+
+SOURCE is only read, and its agent session may stay open. Carried over: the commits
+of its current branch and its uncommitted files. Not carried: other branches, the
+stash, ignored files and data you copied in; use copy for those. The review of
+TARGET covers the work of both agents since the original import.
+
+  AGENT                 codex or claude: required for a new TARGET, checked for an existing one
+  --agent AGENT         compatibility spelling of AGENT; do not combine both spellings
+  --from SOURCE         the instance whose work is handed over (required)
+  --note none|generate  none (default): no note, you give your own instructions;
+                        generate: the agent of SOURCE summarizes its session (needs quota left)
+  --send                send the note as the first message without asking
+  --model M             the model for the first session (one word)
+  --effort E            the reasoning effort for the first session, such as high
+  --port PORT           host loopback port of a new TARGET
+
+Example: localvm handoff codex --from t1
 HELP
         ;;
         review) cat <<'HELP'
@@ -329,27 +366,33 @@ _localvm() {
         --config) mapfile -t COMPREPLY < <(compgen -f -- "$cur"); return;;
         --agent) mapfile -t COMPREPLY < <(compgen -W 'claude codex' -- "$cur"); return;;
         --mode) mapfile -t COMPREPLY < <(compgen -W 'snapshot clone' -- "$cur"); return;;
-        --confirm) mapfile -t COMPREPLY < <(compgen -W "$(localvm "${config[@]}" list --names 2>/dev/null)" -- "$cur"); return;;
-        --commit|--port|--prompt|--ref|--namespace) COMPREPLY=(); return;;
+        --confirm|--from) mapfile -t COMPREPLY < <(compgen -W "$(localvm "${config[@]}" list --names 2>/dev/null)" -- "$cur"); return;;
+        --note) mapfile -t COMPREPLY < <(compgen -W 'none generate' -- "$cur"); return;;
+        --commit|--port|--prompt|--ref|--namespace|--model|--effort) COMPREPLY=(); return;;
     esac
     local words='' names=''
     case $command in
-        agent|start|review|apply|destroy|status|shell|stop|create|engine|build|test|serve|health|agent-smoke)
+        agent|start|handoff|review|apply|destroy|status|shell|stop|create|engine|build|test|serve|health|agent-smoke)
             if ((COMP_CWORD == position + 1)); then names=$(localvm "${config[@]}" list --names 2>/dev/null); fi;;
     esac
     case $command in
-        '') words='--config init config doctor init-policy list ls completion help agent review apply destroy
-                   status shell ssh stop prepare create engine build test serve health agent-smoke copy cp';;
-        help) words='init config doctor init-policy list ls completion help agent review apply destroy
+        '') words='--config init config doctor init-policy list ls completion help agent handoff review apply
+                   destroy status shell ssh stop prepare create engine build test serve health agent-smoke copy cp';;
+        help) words='init config doctor init-policy list ls completion help agent handoff review apply destroy
                      status shell ssh stop prepare create engine build test serve health agent-smoke copy cp';;
         init) words='--namespace --mode';;
         list) words='--names';;
-        agent|start)
-            words='--agent --commit --port --committed-only --prompt --text-terminal --fullscreen'
+        agent|start|handoff)
+            if [[ $command == handoff ]]; then
+                words='--from --agent --note --send --model --effort --port'
+            else
+                words='--agent --commit --port --committed-only --prompt --resume --model --effort
+                       --text-terminal --fullscreen'
+            fi
             local provider_selected=false
             for ((i = position + 1; i < COMP_CWORD; i++)); do
                 case ${COMP_WORDS[i]} in
-                    --prompt|--port|--commit) ((i++));;
+                    --prompt|--port|--commit|--model|--effort|--from|--note) ((i++));;
                     --agent|codex|claude) provider_selected=true;;
                 esac
             done
@@ -407,7 +450,9 @@ main() {
         [[ $# -eq 2 ]] || fail 'usage: localvm copy SOURCE DEST; see localvm help copy'
         copy_source=$1; copy_target=$2
         shift 2
-    elif $instance_command && [[ $action != agent && $# -ge 1 && $1 != -* ]]; then name=$1; shift; fi
+    elif $instance_command && [[ $action != agent && $action != handoff && $# -ge 1 && $1 != -* ]]; then
+        name=$1; shift
+    fi
     if [[ $action == completion ]]; then
         [[ ${1:-} != --help && ${1:-} != -h ]] || { command_help completion; exit 0; }
         [[ $# -eq 1 && $1 == bash ]] || fail 'usage: localvm completion bash'
@@ -417,18 +462,21 @@ main() {
     declare -A accepted=(
         [init]='--namespace --mode' [list]='--names' [status]='--json'
         [prepare]='--agent --commit --port --committed-only'
-        [agent]='--agent --commit --port --committed-only --prompt --text-terminal --fullscreen'
+        [agent]='--agent --commit --port --committed-only --prompt --resume --model --effort --text-terminal --fullscreen'
+        [handoff]='--from --agent --note --send --model --effort --port'
         [review]='--no-pager' [apply]='--allow-control-files --ref --replace' [destroy]='--confirm')
     declare -A options=()
     while [[ $# -gt 0 ]]; do
         option=$1
         if [[ $option == --help || $option == -h ]]; then command_help "$action"; exit 0; fi
-        if [[ $action == agent && $option != -* ]]; then
+        if [[ ( $action == agent || $action == handoff ) && $option != -* ]]; then
             if [[ $option == codex || $option == claude ]]; then
                 [[ -z $positional_agent ]] || fail 'choose only one agent: codex or claude'
                 positional_agent=$option
             elif [[ -z $name && -z $positional_agent ]]; then
                 name=$option
+            elif [[ $action == handoff ]]; then
+                fail 'usage: localvm handoff [TARGET] [codex|claude] --from SOURCE [OPTIONS]'
             else
                 fail 'usage: localvm agent [NAME] [codex|claude] [OPTIONS]'
             fi
@@ -439,7 +487,7 @@ main() {
             || fail "unexpected argument for $action: $option; see localvm help $action"
         [[ -z ${options[$option]+set} ]] || fail "duplicate $option"
         case "$option" in
-            --committed-only|--text-terminal|--fullscreen|--no-pager|--allow-control-files|--replace|--json|--names)
+            --committed-only|--text-terminal|--fullscreen|--resume|--send|--no-pager|--allow-control-files|--replace|--json|--names)
                 options[$option]=true; shift;;
             *) [[ $# -ge 2 ]] || fail "$option needs a value"; options[$option]=$2; shift 2;;
         esac
@@ -458,17 +506,29 @@ main() {
     fi
     [[ -n $commit && $commit != -* ]] || fail '--commit needs a commit or ref'
     [[ -z $port || $port =~ ^[0-9]+$ ]] || fail '--port must be a number'
+    model=${options[--model]-} effort=${options[--effort]-}
+    [[ -z ${options[--model]+set} || $model =~ ^[A-Za-z0-9._:-]{1,64}$ ]] \
+        || fail '--model takes one word of letters, digits, ".", "_", ":" or "-"'
+    [[ -z ${options[--effort]+set} || $effort =~ ^[a-z]{1,16}$ ]] \
+        || fail '--effort takes one lowercase word, such as high'
+    source_value=${options[--from]-}
+    if [[ $action == handoff ]]; then
+        [[ -n $source_value ]] || fail 'handoff needs --from SOURCE, the instance whose work is handed over'
+        [[ -z ${options[--note]+set} || ${options[--note]} == none || ${options[--note]} == generate ]] \
+            || fail '--note takes none or generate'
+        [[ -z ${options[--send]:-} || ${options[--note]:-} != none ]] || fail '--send needs a note; drop --note none'
+    fi
     # Before any side effect: agent would otherwise prepare and create a new instance, then refuse.
     [[ -z ${options[--text-terminal]:-} || -z ${options[--fullscreen]:-} ]] \
         || fail '--text-terminal and --fullscreen cannot be combined'
     if [[ ( -n ${options[--text-terminal]:-} || -n ${options[--fullscreen]:-} ) && -n $agent && $agent != codex ]]; then
         fail 'terminal mode options are only supported for Codex'
     fi
-    if [[ ( $action == agent || $action == shell ) && ( ! -t 0 || ! -t 1 ) ]]; then
+    if [[ ( $action == agent || $action == handoff || $action == shell ) && ( ! -t 0 || ! -t 1 ) ]]; then
         if [[ $action == agent ]]; then
             fail 'agent needs a terminal; scripts use localvm prepare --agent claude|codex, then create and agent-smoke'
         fi
-        fail 'shell needs a terminal'
+        fail "$action needs a terminal"
     fi
     for dependency in python3 git flock mktemp; do
         command -v "$dependency" >/dev/null || fail "missing dependency: $dependency"
@@ -515,12 +575,25 @@ main() {
         [[ ${#copy_names[@]} -eq 1 ]] || fail 'incomplete copy instance selection'
         name=${copy_names[0]}
     fi
-    helper resolve "$action" "$name" "$agent" "$prepare_given" > "$context_file"
-    mapfile -d '' -t resolved < "$context_file"
-    [[ ${#resolved[@]} -eq 3 && ${resolved[0]} =~ ^[a-z0-9-]+$ ]] || fail 'incomplete instance resolution'
+    if [[ $action == handoff ]]; then
+        helper resolve-handoff "$name" "$agent" "$source_value" "$([[ -n $port ]] && echo true || echo false)" \
+            > "$context_file"
+        mapfile -d '' -t resolved < "$context_file"
+        [[ ${#resolved[@]} -eq 5 && ${resolved[3]} =~ ^[a-z0-9-]+$ ]] || fail 'incomplete handoff resolution'
+        source_instance=${resolved[3]}
+        source_short=${resolved[4]}
+    else
+        helper resolve "$action" "$name" "$agent" "$prepare_given" > "$context_file"
+        mapfile -d '' -t resolved < "$context_file"
+        [[ ${#resolved[@]} -eq 3 ]] || fail 'incomplete instance resolution'
+    fi
+    [[ ${resolved[0]} =~ ^[a-z0-9-]+$ ]] || fail 'incomplete instance resolution'
     instance=${resolved[0]}
     short=${resolved[1]}
     new=${resolved[2]}
+    if [[ -n ${options[--resume]:-} && $new == new ]]; then
+        fail "$short has no conversation to resume yet; run localvm agent $short without --resume"
+    fi
     if [[ $action == destroy ]]; then
         if [[ -n $confirm ]]; then
             [[ $confirm == "$instance" || $confirm == "$short" ]] || fail "destroy needs --confirm $short"
@@ -528,6 +601,17 @@ main() {
             fail "destroy needs --confirm $short"
         fi
     fi
+    # A refusal that names the command holding an instance's lock: $1 short name, $2 holder.
+    held() {
+        case $2 in
+            session) fail "$1 is in use by localvm agent (the agent session); quit it first";;
+            shell) fail "$1 is in use by localvm shell; exit that shell first";;
+        esac
+        if [[ " $INSTANCE_COMMANDS " == *" $2 "* ]]; then
+            fail "$1 is in use by localvm $2; wait for it to finish, then retry"
+        fi
+        fail "$1 has an operation in progress; wait for it to finish, then retry"
+    }
     # Hold one lock for the entire lifecycle action, including interactive sessions.
     # The state paths and the lock's non-symlink status were checked by the resolve step.
     # The holder writes its command in the file, so a refused command can say what to do.
@@ -536,24 +620,41 @@ main() {
     if ! flock -n "$lock_fd"; then
         holder=
         read -r holder < "$lock_file" || true
-        case $holder in
-            session)
-                if [[ $action == serve ]]; then
-                    fail "Cannot run serve on $short while its agent session is open.
+        if [[ $holder == session && $action == serve ]]; then
+            fail "Cannot run serve on $short while its agent session is open.
 Exit the agent first; the VM and your work remain available.
 Then run: localvm serve $short"
-                fi
-                fail "$short is in use by localvm agent (the agent session); quit it first";;
-            shell) fail "$short is in use by localvm shell; exit that shell first";;
-        esac
-        if [[ " $INSTANCE_COMMANDS " == *" $holder "* ]]; then
-            fail "$short is in use by localvm $holder; wait for it to finish, then retry"
         fi
-        fail "$short has an operation in progress; wait for it to finish, then retry"
+        if [[ $holder == session && $action == handoff ]]; then
+            fail "$short has an open session; quit it first (its conversation is resumed afterwards)"
+        fi
+        held "$short" "$holder"
     fi
     printf '%s\n' "$action" > "$lock_file"
+    source_lock_file='' source_fd=''
+    release_source() {
+        if [[ -n $source_lock_file ]]; then : > "$source_lock_file"; source_lock_file=''; fi
+        if [[ -n $source_fd ]]; then exec {source_fd}>&-; source_fd=''; fi
+    }
     # Emptied on exit, still under the lock: the next holder never inherits a stale name.
-    trap 'rm -f -- "$context_file"; : > "$lock_file"' EXIT
+    trap 'rm -f -- "$context_file"; : > "$lock_file"; release_source' EXIT
+    if [[ $action == handoff ]]; then
+        # The source is only read. An agent or shell session may keep it; any other command may not.
+        exec {source_fd}<> "$state_root/.$source_instance.lock"
+        if flock -n "$source_fd"; then
+            source_lock_file="$state_root/.$source_instance.lock"
+            printf 'handoff\n' > "$source_lock_file"
+        else
+            holder=
+            read -r holder < "$state_root/.$source_instance.lock" || true
+            [[ $holder == session || $holder == shell ]] || held "$source_short" "$holder"
+            exec {source_fd}>&-
+            source_fd=''
+        fi
+        helper handoff-read "$source_instance" "$agent" "$port" "${options[--note]:-}" "${options[--send]:-}" \
+            "$model" "$effort"
+        release_source
+    fi
     if [[ $action == prepare || ( $action == agent && $new == new ) ]]; then
         helper prepare "$agent" "$commit" "$port" "${options[--committed-only]:-false}"
         if [[ $action == prepare ]]; then printf 'next: localvm create %s\n' "$short"; exit 0; fi
@@ -568,7 +669,7 @@ Then run: localvm serve $short"
     if [[ ( -n ${options[--text-terminal]:-} || -n ${options[--fullscreen]:-} ) && $agent != codex ]]; then
         fail 'terminal mode options are only supported for Codex'
     fi
-    if [[ $action == create || $action == agent ]]; then
+    if [[ $action == create || $action == agent || $action == handoff ]]; then
         helper create-guard
         if [[ -z $vm_id ]]; then
             create_args=(create --name "$instance")
@@ -584,8 +685,11 @@ Then run: localvm serve $short"
         read_fields
         if [[ $phase == created ]]; then
             helper seed
+            if [[ $action == handoff ]]; then helper carry; fi
             helper engine-check report
             helper ready
+        elif [[ $action == handoff ]]; then
+            helper carry
         fi
         read_fields
         [[ $phase == ready ]] || fail 'incomplete bootstrap; VM preserved'
@@ -607,8 +711,20 @@ Then run: localvm serve $short"
         # (sbx kit inspect: claude --dangerously-skip-permissions); never duplicate it here.
         if [[ -n ${options[--prompt]+set} ]]; then agent_args+=(-- "${options[--prompt]}"); fi
         printf 'session\n' > "$lock_file"
+        if [[ $action == handoff ]]; then
+            # The first session's note, model, effort and resume were recorded by handoff-read.
+            if [[ $new == existing ]]; then
+                printf 'Opening %s in %s, resuming its last conversation.\n' "$agent" "$short"
+            else
+                printf 'Opening %s in %s (%s).\n' "$agent" "$short" "$instance"
+            fi
+            helper interactive false '' '' "${agent_args[@]}"
+            printf 'next: localvm review %s   (%s keeps running; localvm stop %s frees its memory)\n' \
+                "$short" "$source_short" "$source_short"
+            exit 0
+        fi
         printf 'Opening %s in %s (%s).\n' "$agent" "$short" "$instance"
-        helper interactive "${agent_args[@]}"
+        helper interactive "${options[--resume]:-false}" "$model" "$effort" "${agent_args[@]}"
         printf 'next: localvm review %s\n' "$short"
         exit 0
     fi

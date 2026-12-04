@@ -25,7 +25,7 @@ import uuid
 # bin/localvm runs this file with python3 -I: only this checkout is importable,
 # never the current directory or the project repository.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from localvm import agent_context, clone, copying, project, prompt, review, vm as dev  # noqa: E402
+from localvm import agent_context, clone, copying, handoff, project, prompt, review, vm as dev  # noqa: E402
 from localvm.snapshot import Refusal, archive, git, operator_identity  # noqa: E402
 
 PREPARE_OPTIONS = '--commit, --port or --committed-only'
@@ -197,6 +197,53 @@ def resolve(config, root, action, value, agent, prepare_given):
     return instance, short, 'new' if not exists else 'existing'
 
 
+def resolve_handoff(config, root, value, agent, source_value, port_given):
+    """The target and the source of a handoff, checked before any lock or side effect."""
+    source = project.expand(config, source_value)
+    source_short = project.short(config, source)
+    if value:
+        target = project.expand(config, value)
+    elif agent:
+        target = next_name(config, root)
+    else:
+        raise Refusal(f'name the new agent or the target: localvm handoff codex --from {source_short}, '
+                      f'or localvm handoff t1 --from {source_short}')
+    short = project.short(config, target)
+    if config['mode'] == 'clone':
+        raise Refusal(f'handoff supports snapshot mode only; in clone mode:\n'
+                      f'  localvm review {source_short}, localvm apply {source_short}, git switch localvm/{source}, '
+                      f'then localvm agent {short} {agent or "codex"}')
+    if target == source:
+        raise Refusal(f'{short} cannot hand over to itself; name another target')
+    for name in (source, target):
+        # Bash opens both lock files next; they must not be planted links.
+        project.no_links(root / ('.' + name + '.lock'))
+        project.no_links(root / name / 'state.json')
+    _, state = project.read_state(config, source)
+    if state['phase'] == 'removed':
+        raise Refusal(f'{source_short} was destroyed; there is nothing to hand over')
+    if state['phase'] != 'ready':
+        raise Refusal(f'{source_short} is {state["phase"]}, not ready; run localvm create {source_short}')
+    if not (root / target / 'state.json').exists():
+        if not agent:
+            raise Refusal(f'{short} has no state yet; name its agent: '
+                          f'localvm handoff {short} codex --from {source_short} (or claude)')
+        return target, short, 'new', source, source_short
+    if json.loads((root / target / 'state.json').read_text()).get('phase') == 'removed':
+        raise Refusal(f'{short} was destroyed, and names are never reused; '
+                      f'hand over to a new instance with: localvm handoff {agent or "codex"} --from {source_short}')
+    _, existing = project.read_state(config, target)
+    if agent and agent != existing['agent']:
+        raise Refusal(f'{short} uses {existing["agent"]}; its agent is fixed at creation; run localvm handoff '
+                      f'{short} --from {source_short}, or hand over to a new instance with: localvm handoff '
+                      f'{project.short(config, next_name(config, root))} {agent} --from {source_short}')
+    if port_given:
+        raise Refusal(f'--port is only for a new target; {short} keeps its port')
+    if existing['phase'] != 'ready':
+        raise Refusal(f'{short} is {existing["phase"]}, not ready; run localvm create {short}')
+    return target, short, 'existing', source, source_short
+
+
 def prepare(config, directory, instance, agent, revision, port, committed_only):
     if agent not in config['agents']:
         raise Refusal(f'agent {agent} is not in "agents" of {config["config"]}')
@@ -207,17 +254,22 @@ def prepare(config, directory, instance, agent, revision, port, committed_only):
         prepare_state(config, directory, instance, agent, revision, port, committed_only)
 
 
+def initial_state(config, instance, agent, port) -> dict:
+    state = {'schema': 1, 'name': instance, 'mode': config['mode'], 'agent': agent, 'port': port,
+             'guest_port': config['ports']['guest'], 'project_binding': config['binding'],
+             'repo': config['repo'], 'adapter': config.get('adapter'), 'resources': config['resources'],
+             'network': config['network'], 'phase': 'prepared', 'owner': str(uuid.uuid4())}
+    for key in ('network_mode', 'network_udp'):
+        if key in config:
+            state[key] = config[key]
+    return state
+
+
 def prepare_state(config, directory, instance, agent, revision, port, committed_only):
     repo = Path(config['repo'])
     directory.mkdir(mode=0o700)
     try:
-        state = {'schema': 1, 'name': instance, 'mode': config['mode'], 'agent': agent, 'port': port,
-                 'guest_port': config['ports']['guest'], 'project_binding': config['binding'],
-                 'repo': config['repo'], 'adapter': config.get('adapter'), 'resources': config['resources'],
-                 'network': config['network'], 'phase': 'prepared', 'owner': str(uuid.uuid4())}
-        for key in ('network_mode', 'network_udp'):
-            if key in config:
-                state[key] = config[key]
+        state = initial_state(config, instance, agent, port)
         if config['mode'] == 'snapshot':
             manifest = archive(repo, revision, directory / 'source.tar', allow_dirty=committed_only)
             state.update(workdir=dev.SNAPSHOT_WORK, **manifest)
@@ -233,6 +285,55 @@ def prepare_state(config, directory, instance, agent, revision, port, committed_
         shutil.rmtree(directory)  # Only this newly-created private directory.
         raise
     print(f'prepared {project.short(config, instance)} ({config["mode"]}, port {port}): {detail}')
+
+
+def handoff_read(config, root, instance, source_name, agent, port, choice, send, model, effort):
+    """Prepare a new target from the source's import, or check an existing one; then read the source's
+    work and run the note flow. A new target is removed again if anything fails before its VM exists."""
+    directory = root / instance
+    source_dir, source = project.read_state(config, source_name)
+    if source['phase'] != 'ready':
+        raise Refusal(f'{project.short(config, source_name)} is {source["phase"]}, not ready')
+    new = not (directory / 'state.json').exists()
+    if new:
+        if agent not in config['agents']:
+            raise Refusal(f'agent {agent} is not in "agents" of {config["config"]}')
+        if directory.exists():
+            raise Refusal('this name already has a state, even if removed; choose a new name')
+        archive_file = source_dir / 'source.tar'
+        project.no_links(archive_file)
+        data = archive_file.read_bytes()
+        if hashlib.sha256(data).hexdigest() != source['sha256']:
+            raise Refusal(f'{archive_file} changed on disk; no handoff')
+        with port_lock():
+            port = choose_port(config, directory, port)
+            directory.mkdir(mode=0o700)
+            try:
+                handoff.write_private(directory / 'source.tar', data)
+                state = initial_state(config, instance, agent, port)
+                state.update(workdir=dev.SNAPSHOT_WORK, **{k: source[k] for k in (
+                    'source_commit', 'files', 'excluded', 'uncommitted_omitted', 'sha256')})
+                dev.save(directory, state)
+            except BaseException:
+                shutil.rmtree(directory)
+                raise
+    else:
+        directory, state = project.read_state(config, instance)
+        if dev.owned(directory, state).get('sessions'):
+            raise Refusal(f'{project.short(config, instance)} has an open session; quit it first '
+                          '(its conversation is resumed afterwards)')
+        quiet(config, directory, state)
+        if state.get('sha256') != source['sha256']:
+            raise Refusal(f'{project.short(config, instance)} and {project.short(config, source_name)} do not come '
+                          'from the same import; handoff needs a common origin')
+        dev.envelope(directory, state)
+    try:
+        record = handoff.read(config, directory, state, source_dir, source, new)
+        handoff.note(config, directory, state, source, record, choice, send, model, effort)
+    except BaseException:
+        if new:
+            shutil.rmtree(directory)  # Only this new private folder: its VM does not exist yet.
+        raise
 
 
 def seed(directory, state):
@@ -292,13 +393,18 @@ def delete_guard(config, directory, state, confirmation):
         return
     quiet(config, directory, state)
     reviewed = state.get('review')
+    successor = ''
     if state['mode'] == 'snapshot':
         current = dev.diff(state)
-        if current and not reviewed:
-            raise Refusal(f'the VM has unreviewed file changes; run localvm review {short}, then destroy')
-        if current and current != review.reviewed_patch(directory, state):
-            raise Refusal(f'the VM changed since the last review; run localvm review {short} again '
-                          '(runtime data is never exported)')
+        if current and not (reviewed and current == review.reviewed_patch(directory, state)):
+            successor = handoff.successor(directory.parent, state['name'], current)
+            if not successor and not reviewed:
+                raise Refusal(f'the VM has unreviewed file changes; run localvm review {short}, then destroy')
+            if not successor:
+                raise Refusal(f'the VM changed since the last review; run localvm review {short} again '
+                              '(runtime data is never exported)')
+            target = project.short(config, successor)
+            print(f'{short}: its work was handed over to {target}; review {target} instead.')
     else:
         repo = Path(state['repo'])
         clone.fetch(repo, state['name'])
@@ -312,14 +418,21 @@ def delete_guard(config, directory, state, confirmation):
             raise Refusal(f'the VM has commits you have not reviewed; run localvm review {short} again')
     if not current:
         print(f'{short}: no code changes; review not required.')
-    elif not review.applied(state):
+    elif not successor and not review.applied(state):
         kept = (f'the reviewed patch stays in {directory / reviewed["patch"]}' if state['mode'] == 'snapshot'
                 else f'its commits stay in refs/sandboxes/{state["name"]}/')
         print(f'note: the last review was not applied; {kept}')
     confirm_delete(state['name'], short, confirmation)
 
 
-def status_lines(config, state, info) -> list[str]:
+def handoff_line(config, state, targets) -> str:
+    """Where this instance's work came from, and where it went."""
+    links = [f'from {project.short(config, r["from"])} ({r["from_agent"]})' for r in handoff.received_from(state)[-1:]]
+    links += [f'handed over to {project.short(config, t["name"])} ({t["agent"]})' for t in targets]
+    return '; '.join(links)
+
+
+def status_lines(config, state, info, targets=()) -> list[str]:
     short = project.short(config, state['name'])
     phase = state['phase']
     start = (f'{state["mode"]}, imported commit {state["source_commit"][:12]}' if state['mode'] == 'snapshot'
@@ -352,9 +465,11 @@ def status_lines(config, state, info) -> list[str]:
         hint = f'git merge {state["applied"]["branch"]}, then localvm destroy {short}'
     else:
         hint = f'localvm agent {short} (agent session), then localvm review {short}'
+    links = handoff_line(config, state, targets)
     return [f'{short} ({state["name"]}): {phase}',
             f'  mode     {start}',
             f'  agent    {state["agent"]}',
+            *([f'  handoff  {links}'] if links else []),
             f'  network  {state.get("network_mode", "restricted")}'
             f'{" (TCP + UDP)" if state.get("network_udp") else " (TCP)"}',
             f'  port     http://127.0.0.1:{state["port"]}/ -> guest {state["guest_port"]}',
@@ -373,15 +488,20 @@ def status(config, directory, state, as_json):
             info = {'state': 'absent or foreign; see localvm list'}
     else:
         info = {'state': 'ownership not recorded' if state['phase'] == 'creating' else 'not created'}
+    # One entry per instance, even when the work went to it more than once.
+    targets = handoff.unique([{'name': t['name'], 'agent': t['agent']}
+                              for t, _ in handoff.handed_to(directory.parent, state['name'])])
     if as_json:
         print(json.dumps({'name': state['name'], 'mode': state['mode'], 'agent': state['agent'],
+                          'lineage': state.get('lineage', []),
+                          'handed_over_to': [t['name'] for t in targets],
                           'network_mode': state.get('network_mode', 'restricted'),
                           'network_udp': state.get('network_udp', False),
                           'phase': state['phase'], 'port': state['port'], 'source_commit': state['source_commit'],
                           'project_binding': state['project_binding'], 'id': state.get('id'),
                           'state': info.get('state'), 'sessions': info.get('sessions')}, indent=2))
         return
-    print('\n'.join(status_lines(config, state, info)))
+    print('\n'.join(status_lines(config, state, info, targets)))
 
 
 def list_instances(config, root):
@@ -405,7 +525,11 @@ def list_instances(config, root):
         if state.get('project_binding') != config['binding']:
             status_text += ' (older configuration)'
         name = project.short(config, str(state.get('name', '?')))
-        rows.append((name, *(str(state.get(k, '?')) for k in ('phase', 'mode', 'agent', 'port')), status_text))
+        agent = str(state.get('agent', '?'))
+        if received := handoff.received_from(state)[-1:]:
+            agent += f' (from {project.short(config, received[0]["from"])})'
+        rows.append((name, *(str(state.get(k, '?')) for k in ('phase', 'mode')), agent, str(state.get('port', '?')),
+                     status_text))
     widths = [max(len(row[i]) for row in rows) for i in range(5)]
     for row in rows:
         print('  '.join(cell.ljust(width) for cell, width in zip(row, widths)) + '  ' + row[5])
@@ -524,7 +648,7 @@ def print_init(path):
 
 
 PROJECT_OPERATIONS = {'context', 'config', 'init-guard', 'init-settings', 'transport-global', 'list', 'resolve',
-                      'copy-name'}
+                      'resolve-handoff', 'copy-name'}
 
 
 def project_operation(config, root, operation, args):
@@ -534,6 +658,9 @@ def project_operation(config, root, operation, args):
     elif operation == 'resolve':
         action, value, agent, prepare_given = args
         emit(*resolve(config, root, action, value, agent, prepare_given == 'true'))
+    elif operation == 'resolve-handoff':
+        value, agent, source, port_given = args
+        emit(*resolve_handoff(config, root, value, agent, source, port_given == 'true'))
     elif operation == 'copy-name':
         emit(copying.selector(*args))
     elif operation == 'config':
@@ -649,9 +776,14 @@ def instance_operation(config, directory, state, operation, args):
         dev.envelope(directory, state)
     elif operation == 'seed':
         seed(directory, state)
+    elif operation == 'carry':
+        handoff.carry(config, directory, state)
     elif operation == 'ready':
         if state['phase'] != 'created' or not state.get('base'):
             raise Refusal('incomplete bootstrap')
+        if any(not r.get('carried') for r in state.get('handoffs', [])):
+            raise Refusal(f'carry failed; VM preserved; destroy {project.short(config, instance)} '
+                          'and run handoff again')
         state['phase'] = 'ready'
         dev.save(directory, state)
     elif operation == 'auth':
@@ -686,12 +818,21 @@ def instance_operation(config, directory, state, operation, args):
     elif operation == 'interactive':
         if state['phase'] != 'ready':
             raise Refusal('incomplete bootstrap')
+        resume, model, effort, *extra = args
+        message = None
+        if '--' in extra:
+            extra, message = extra[:extra.index('--')], extra[extra.index('--') + 1]
         dev.require_agent_auth(state)
         dev.envelope(directory, state)
+        # After a handoff, its first session's choices win; they are used once.
+        once = handoff.session_once(directory, state)
         # bin/localvm refused already, before preparing anything, without a terminal.
         with agent_context.session(directory, state) as context:
-            dev.sbx('run', '--name', instance, '--', *context, *args,
-                    capture=False, timeout=None, interactive=True)
+            launch = agent_context.launch(state['agent'], context, extra,
+                                          resume=once.get('resume') or resume == 'true',
+                                          model=once.get('model') or model, effort=once.get('effort') or effort,
+                                          message=once.get('message') or message)
+            dev.sbx('run', '--name', instance, '--', *launch, capture=False, timeout=None, interactive=True)
     elif operation == 'shell':
         if state['phase'] != 'ready':
             raise Refusal(f'shell needs a completed bootstrap; run localvm create {project.short(config, instance)}')
@@ -764,6 +905,9 @@ def main(argv=None):
     if operation == 'prepare':
         agent, revision, port, committed_only = args
         prepare(config, directory, instance, agent, revision, port, committed_only == 'true')
+        return
+    if operation == 'handoff-read':
+        handoff_read(config, root, instance, *args)
         return
     directory, state = project.read_state(config, instance)
     instance_operation(config, directory, state, operation, args)

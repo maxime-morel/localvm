@@ -87,7 +87,9 @@ def run(args, *, capture=True, timeout=60, cwd=None, interactive=False,
                                 continue
                             total += len(block)
                             if total > output_limit:
-                                raise Refusal(f'command output exceeds {output_limit // 1024**2} MiB; inspect inside VM')
+                                size = (f'{output_limit // 1024**2} MiB' if output_limit >= 1024**2
+                                        else f'{output_limit // 1024} KiB')
+                                raise Refusal(f'command output exceeds {size}; inspect inside VM')
                             if not capture:
                                 print(terminal_text(decoders[key.fileobj].decode(block)), end='', flush=True)
                             elif key.fileobj is process.stdout:
@@ -394,9 +396,10 @@ def check_network_grants(state, rules, denied):
     udp_check(state)
 
 
-def guest(state, *command, capture=True, timeout=120):
+def guest(state, *command, capture=True, timeout=120, workdir=None, output_limit=None):
     # Every command executes in sbx, never in host Docker. No fallback path.
-    return sbx('exec', state['name'], *command, capture=capture, timeout=timeout)
+    return sbx('exec', *(['-w', workdir] if workdir else []), state['name'], *command, capture=capture,
+               timeout=timeout, output_limit=output_limit)
 
 
 def development(state, action, capture=False):
@@ -473,8 +476,13 @@ def diff(state):
     """Snapshot mode: the VM's work as a patch against the imported commit."""
     if not re.fullmatch('[0-9a-f]{40,64}', state.get('base', '')):
         raise Refusal('bootstrap incomplete; preserve VM for inspection')
+    return changes_since(state, state['base'])
+
+
+def changes_since(state, commit):
+    """The VM's work tree, untracked files included, as a patch against one of its commits."""
     sbx('cp', str(GUEST / 'export.py'), state['name'] + ':/tmp/sandbox-export.py')
-    patch = guest(state, 'python3', '/tmp/sandbox-export.py', SNAPSHOT_WORK, state['base'])
+    patch = guest(state, 'python3', '/tmp/sandbox-export.py', SNAPSHOT_WORK, commit)
     if len(patch) > 32 * 1024**2:
         raise Refusal('patch exceeds 32 MiB; inspect inside VM')
     return patch
