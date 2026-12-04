@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Maxime Morel-Bailly
 # SPDX-License-Identifier: MIT
-"""Trusted host helpers around the Docker Sandboxes CLI (sbx v0.54.1).
+"""Trusted host helpers around the Docker Sandboxes CLI (sbx v0.55.0 or later).
 
 They run from this checkout, never from agent-produced files. No host Docker
 mutation, environment-file lifecycle, MCP gateway or unreviewed change reaches the host.
@@ -28,14 +28,15 @@ CONTROL_CWD = PACKAGE  # Replaced by the validated private state directory.
 SNAPSHOT_WORK = '/home/agent/workspace'
 # sbx --clone mounts the repository here read-only and clones it at the host path.
 CLONE_SOURCE = '/run/sandbox/source'
-VERSION = 'v0.54.1'
-# Destinations the official kits need for the agents themselves (observed with sbx 0.54.1).
+# The oldest release this contract was verified with; later ones are accepted, earlier ones refused.
+MINIMUM = (0, 55, 0)
+# Destinations the official kits need for the agents themselves (observed with sbx 0.55.0).
 PROVIDERS = {'codex': {'api.openai.com:443', 'openai.com:443', 'auth.openai.com:443',
                        'chatgpt.com:443', 'files.openai.com:443', 'releases.openai.com:443'},
              'claude': {'api.anthropic.com:443', 'platform.claude.com:443',
                         'claude.com:443', 'downloads.claude.ai:443'}}
 BLOCKED_KIT = {'codex': set(), 'claude': {'mcp-proxy.anthropic.com:443', 'bridge.claudeusercontent.com:443'}}
-# Rules the official kits add themselves (observed in `sbx policy ls` with sbx 0.54.1).
+# Rules the official kits add themselves (observed in `sbx policy ls` with sbx 0.55.0).
 KIT_DOWNLOADS = {'api.github.com:443', 'github.com:443', 'release-assets.githubusercontent.com:443',
                  'codeload.github.com:443', 'dhi.io:80', 'deb.debian.org:80'}
 OUTPUT_LIMIT = 32 * 1024**2
@@ -106,7 +107,8 @@ def run(args, *, capture=True, timeout=60, cwd=None, interactive=False,
     if code:
         # Never echo output that might include a login URL, token or provider body.
         verb = args[2] if len(args) > 2 and args[1] == '--no-input' else args[1]
-        hint = ('if sbx reported a Docker sign-in or authentication error (401, "failed to decrypt secret"), '
+        hint = ('if sbx was just upgraded, run sbx daemon restart (it stops the running VMs); '
+                'if sbx reported a Docker sign-in or authentication error (401, "failed to decrypt secret"), '
                 'its credential refresh failed and a retry may work; if it persists, check sbx diagnose; '
                 'otherwise run sbx ls or sbx inspect in your terminal'
                 if Path(args[0]).name == 'sbx' else 'run the command in your terminal to see why')
@@ -170,12 +172,14 @@ def disk_free() -> int:
 
 
 def sbx_version() -> str:
-    """The sbx version line, refused unless it is the one release this contract was verified with."""
+    """The sbx version line, refused when it is older than MINIMUM or unreadable."""
+    minimum = 'v' + '.'.join(map(str, MINIMUM))
     if not shutil.which('sbx', path=clean_env()['PATH']):
-        raise Refusal(f'sbx is not installed; install sbx {VERSION} (Ubuntu: package docker-sbx)')
+        raise Refusal(f'sbx is not installed; install sbx {minimum} or later (Ubuntu: package docker-sbx)')
     version = sbx('version').decode().strip()
-    if not version.startswith('sbx version ' + VERSION + ' '):
-        raise Refusal(f'localvm is verified only with sbx {VERSION}; got {terminal_text(version)}; install {VERSION}')
+    found = re.match(r'sbx version v([0-9]+)\.([0-9]+)\.([0-9]+) ', version)
+    if not found or tuple(map(int, found.groups())) < MINIMUM:
+        raise Refusal(f'localvm needs sbx {minimum} or later; got {terminal_text(version)}')
     return version
 
 
@@ -281,7 +285,7 @@ def global_oauth() -> set[str]:
     for item in inventory(sbx('secret', 'ls', '--global', '--json'))['secrets']:
         service = item.get('service') or item.get('name')
         kind = item.get('type') or item.get('auth_type')
-        # 0.54.1 renders both keys and OAuth as type=service. Its OAuth label
+        # 0.55.0 renders both keys and OAuth as type=service. Its OAuth label
         # is metadata, not the credential. Never print or persist this field.
         oauth = kind == 'oauth' or (kind == 'service' and
                  bool(re.fullmatch(r'\(oauth [^)]+\)', str(item.get('secret') or ''))))
@@ -355,7 +359,7 @@ def envelope(directory, state):
     if not BLOCKED_KIT[state['agent']] <= denied:
         raise Refusal('unwanted kit integrations must have explicit instance deny rules')
     check_network_grants(state, policy['rules'], denied)
-    # Stopped VMs report no ports in 0.54.1 (null, or no key at all in clone mode).
+    # Stopped VMs report no ports (no key at all in 0.55.0).
     # Start without an agent and check the actual binding before any development
     # command or model session. In clone mode, the start also restores the host remote.
     if info.get('state') == 'stopped' and info.get('ports') is None:

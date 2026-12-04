@@ -76,7 +76,7 @@ then destroy. Modes: snapshot (default) imports one commit and returns a patch; 
 mounts the repository read-only and returns commits. In both, apply creates the branch
 localvm/<name> from exactly what you reviewed. Details: localvm help COMMAND.
 Aliases: start=agent, ls=list, cp=copy, ssh=shell.
-Requires Linux, Bash >=4.4, Python >=3.12, Git, flock, sbx v0.54.1 and KVM.
+Requires Linux, Bash >=4.4, Python >=3.12, Git, flock, sbx >=0.55.0 and KVM.
 USAGE
 }
 

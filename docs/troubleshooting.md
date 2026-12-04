@@ -2,6 +2,27 @@
 
 Back to the [README](../README.md).
 
+## Updating sbx
+
+localvm needs sbx v0.55.0 or later: earlier releases are affected by
+[CVE-2026-136998](https://docs.docker.com/security/security-announcements/), which let a modified
+kit send credentials managed by the sbx proxy to another destination. localvm was tested with
+v0.55.0 and follows the releases of Docker's apt repository (stable channel, package `docker-sbx`).
+It relies on JSON fields, flags and the rules the official kits add, which can change between
+releases: a newer release may be refused by a check, such as an unexpected VM network grant, until
+localvm supports it.
+
+After an update, every sbx command fails until its daemon restarts, which stops the running VMs
+(their disks are kept):
+
+```bash
+sbx daemon restart
+```
+
+A stopped VM that the new daemon has never started reports no MCP servers at all, so localvm refuses
+it (`VM mounts or MCP differ from the authorized envelope`). Start it once with
+`sbx run -d --name <VM>`: the daemon then reports it again.
+
 ## Codex clipboard
 
 `localvm agent` opens Codex with `--no-alt-screen` and `-c 'tui.copy_on_select="never"'` by default.
