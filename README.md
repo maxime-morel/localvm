@@ -209,6 +209,8 @@ the project's only active instance:
   agent [NAME] [AGENT]  [--commit REF] [--port PORT] [--committed-only]
                         [--prompt TEXT] [--resume] [--model M] [--effort E]
                         [--text-terminal|--fullscreen]
+  handoff [TARGET] [AGENT] --from SOURCE
+                        [--note none|generate] [--send] [--model M] [--effort E] [--port PORT]
   review [NAME]         [--no-pager]
   apply [NAME]          [--allow-control-files] [--ref BRANCH] [--replace]
   destroy [NAME]        [--confirm NAME]

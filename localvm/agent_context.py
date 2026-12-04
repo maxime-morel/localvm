@@ -32,6 +32,12 @@ def instructions(state, runner=''):
             'Both committed and uncommitted workspace edits are included in snapshot review.',
             'A guest commit is fine, but does not apply anything on the host.',
         ]
+        received = [r for r in state.get('handoffs', []) if r.get('carried')]
+        if received:
+            last = received[-1]
+            lines.append(f'This workspace continues work handed over from {last["from"]} ({last["from_agent"]}); '
+                         f'see git log handoff/{last["from"]}.'
+                         + (f' Your previous state is in {last["saved_ref"]}.' if last.get('saved_ref') else ''))
     else:
         lines += [
             'Clone mode: commit completed work on a local VM branch; only commits are returned by review.',

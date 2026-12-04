@@ -16,7 +16,7 @@ CODEX_TEXT_ARGS = ['--no-alt-screen', '-c', 'tui.copy_on_select="never"']
 # The interactive operation receives --resume, --model and --effort first: none by default.
 SESSION = ['interactive', 'false', '', '']
 
-FAKE_HOST = '''import json,sys
+FAKE_HOST = '''import fcntl,json,sys
 from pathlib import Path
 root=Path(__file__).resolve().parents[1]
 state=json.loads((root/'scenario.json').read_text())
@@ -27,6 +27,16 @@ lock=root/'private state'/('.'+instance+'.lock')
 if lock.exists():
  with (root/'holders.jsonl').open('a') as out:
   out.write(json.dumps(lock.read_text().strip())+'\\n')
+if state.get('source'):
+ held=root/'private state'/('.'+state['source']+'.lock')
+ if held.exists():
+  with held.open() as probe:
+   try:
+    fcntl.flock(probe,fcntl.LOCK_EX|fcntl.LOCK_NB); free=True
+   except OSError:
+    free=False
+  with (root/'sources.jsonl').open('a') as out:
+   out.write(json.dumps([op,held.read_text().strip(),free])+'\\n')
 if op == state.get('fail'):
  sys.exit(19)
 if op == 'context':
@@ -35,6 +45,11 @@ elif op == 'resolve':
  name=args[1] or 't9'
  full=name if name.startswith('demo-') else 'demo-'+name
  values=[full,full[5:],'new' if state.get('new') else 'existing']
+elif op == 'resolve-handoff':
+ name=args[0] or 't9'
+ full=name if name.startswith('demo-') else 'demo-'+name
+ source=args[2] if args[2].startswith('demo-') else 'demo-'+args[2]
+ values=[full,full[5:],'new' if state.get('new') else 'existing',source,source[5:]]
 elif op == 'copy-name':
  remote=next(a.split(':',1)[0] for a in args if ':' in a)
  values=['' if remote=='vm' else remote]
@@ -63,16 +78,22 @@ class BashLifecycleTests(unittest.TestCase):
         (self.root / 'private state').mkdir(mode=0o700)
 
     def scenario(self, phase='ready', vm_id='owned-id', fail='', mode='snapshot', agent='codex', new=False,
-                 novm=False):
+                 novm=False, source=''):
         (self.root / 'scenario.json').write_text(json.dumps(
-            {'phase': phase, 'id': vm_id, 'fail': fail, 'mode': mode, 'agent': agent, 'new': new, 'novm': novm}))
-        log = self.root / 'operations.jsonl'
-        log.unlink(missing_ok=True)
-        return log
+            {'phase': phase, 'id': vm_id, 'fail': fail, 'mode': mode, 'agent': agent, 'new': new, 'novm': novm,
+             'source': source}))
+        for name in ('operations.jsonl', 'sources.jsonl'):
+            (self.root / name).unlink(missing_ok=True)
+        return self.root / 'operations.jsonl'
+
+    def source_locks(self):
+        """For each helper call: what the source lock file held, and whether it was free."""
+        log = self.root / 'sources.jsonl'
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
     def execute(self, action, *extra, command=None, cwd=None, terminal=None, **scenario):
         """agent and shell refuse without a terminal, so they run on one unless terminal=False."""
-        if terminal if terminal is not None else action in ('agent', 'start', 'shell', 'ssh'):
+        if terminal if terminal is not None else action in ('agent', 'start', 'handoff', 'shell', 'ssh'):
             code, out, err, calls = self.execute_in_terminal(action, *extra, **scenario)
             return subprocess.CompletedProcess([action], code, out, err), calls
         log = self.scenario(**scenario)
@@ -192,6 +213,101 @@ class BashLifecycleTests(unittest.TestCase):
         self.assertIn('t3 has no conversation to resume yet', result.stderr)
         self.assertEqual([c[0] for c in calls], ['context', 'resolve'])
         self.assertFalse((self.root / 'private state/.demo-t3.lock').exists())
+
+    def test_handoff_to_a_new_instance_reads_the_source_then_creates_carries_and_opens_it(self):
+        expected = ['context', 'resolve-handoff', 'handoff-read', 'fields', 'create-guard', 'transport',
+                    'record-created', 'network', 'envelope', 'fields', 'seed', 'carry', 'engine-check', 'ready',
+                    'fields', 'auth', 'engine-check', 'interactive']
+        new = {'new': True, 'phase': 'prepared', 'vm_id': '', 'source': 'demo-t1'}
+        result, calls = self.execute('handoff', 'codex', '--from', 't1', **new)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([c[0] for c in calls], expected)
+        self.assertEqual(calls[1], ['resolve-handoff', '', 'codex', 't1', 'false'])
+        self.assertEqual(calls[2], ['handoff-read', 'demo-t1', 'codex', '', '', '', '', ''])
+        self.assertEqual(calls[-1], [*SESSION, *CODEX_TEXT_ARGS])
+        self.assertIn('Opening codex in t9 (demo-t9).', result.stdout)
+        self.assertIn('next: localvm review t9   (t1 keeps running; localvm stop t1 frees its memory)', result.stdout)
+        # The source is locked for the read only, then emptied and released before the VM is created.
+        locks = self.source_locks()
+        self.assertEqual(locks[0], ['handoff-read', 'handoff', False])
+        self.assertEqual(locks[1], ['fields', '', True])
+        self.assert_stops_at_each_guard('handoff', ['codex', '--from', 't1'], expected,
+                                        ('resolve-handoff', 'handoff-read', 'transport', 'seed', 'carry', 'ready'),
+                                        **new)
+
+    def test_handoff_back_to_an_existing_instance_carries_into_it_and_resumes(self):
+        expected = ['context', 'resolve-handoff', 'handoff-read', 'fields', 'create-guard', 'network', 'envelope',
+                    'fields', 'carry', 'fields', 'auth', 'engine-check', 'interactive']
+        result, calls = self.execute('handoff', 't1', '--from', 't2', agent='claude', source='demo-t2')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([c[0] for c in calls], expected)
+        self.assertEqual(calls[-1], SESSION)
+        self.assertIn('Opening claude in t1, resuming its last conversation.', result.stdout)
+        self.assertIn('next: localvm review t1   (t2 keeps running; localvm stop t2 frees its memory)', result.stdout)
+
+    def test_handoff_options_reach_the_helper_literally(self):
+        new = {'new': True, 'phase': 'prepared', 'vm_id': '', 'agent': 'claude'}
+        result, calls = self.execute('handoff', 't5', 'claude', '--from', 'demo-t1', '--note', 'generate', '--send',
+                                     '--model', 'opus', '--effort', 'max', '--port', '18401', **new)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls[1], ['resolve-handoff', 't5', 'claude', 'demo-t1', 'true'])
+        self.assertEqual(calls[2], ['handoff-read', 'demo-t1', 'claude', '18401', 'generate', 'true', 'opus', 'max'])
+        _, legacy = self.execute('handoff', 't5', '--agent', 'claude', '--from', 'demo-t1', '--note', 'generate',
+                                 '--send', '--model', 'opus', '--effort', 'max', '--port', '18401', **new)
+        self.assertEqual(legacy, calls)
+
+    def test_handoff_refuses_bad_arguments_before_any_helper_call(self):
+        cases = (('codex',), ('codex', 'claude', '--from', 't1'), ('codex', '--agent', 'codex', '--from', 't1'),
+                 ('t1', 't2', '--from', 't3'), ('codex', '--from', 't1', '--from', 't2'),
+                 ('codex', '--from', 't1', '--note', 'maybe'), ('codex', '--from', 't1', '--note', 'none', '--send'),
+                 ('codex', '--from', 't1', '--model', 'a b'), ('codex', '--from', 't1', '--effort', 'High'),
+                 ('codex', '--from', 't1', '--port', 'x'), ('codex', '--from', 't1', '--resume'),
+                 ('codex', '--from', 't1', '--prompt', 'hello'), ('codex', '--from', 't1', '--fullscreen'))
+        for args in cases:
+            with self.subTest(args=args):
+                result, calls = self.execute('handoff', *args)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn('refused:', result.stderr)
+                self.assertEqual(calls, [])
+        result, calls = self.execute('handoff', 'codex', '--from', 't1', terminal=False)
+        self.assertIn('handoff needs a terminal', result.stderr)
+        self.assertEqual(calls, [])
+        # Same source and target, clone mode, an unknown source: refused by the resolution, before any lock.
+        result, calls = self.execute('handoff', 'codex', '--from', 't1', fail='resolve-handoff')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual([c[0] for c in calls], ['context', 'resolve-handoff'])
+        self.assertFalse(list((self.root / 'private state').glob('.*.lock')))
+
+    def test_handoff_locks_the_target_then_reads_beside_a_source_session_only(self):
+        source = self.root / 'private state/.demo-t1.lock'
+        for holder, refusal in (('session', ''), ('shell', ''),
+                                ('review', 't1 is in use by localvm review; wait for it to finish, then retry'),
+                                ('', 't1 has an operation in progress; wait for it to finish, then retry')):
+            with self.subTest(holder=holder), source.open('w') as held:
+                held.write(holder + '\n')
+                held.flush()
+                fcntl.flock(held, fcntl.LOCK_EX)
+                result, calls = self.execute('handoff', 'codex', '--from', 't1', new=True, phase='prepared',
+                                             vm_id='', source='demo-t1')
+                if refusal:
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(result.stderr, f'refused: {refusal}\n')
+                    self.assertEqual([c[0] for c in calls], ['context', 'resolve-handoff'])
+                    # The target was locked first, and released.
+                    self.assertEqual((self.root / 'private state/.demo-t9.lock').read_text(), '')
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(['handoff-read', holder, False], self.source_locks())
+                self.assertEqual(source.read_text(), holder + '\n')
+        target = self.root / 'private state/.demo-t1.lock'
+        with target.open('w') as held:
+            held.write('session\n')
+            held.flush()
+            fcntl.flock(held, fcntl.LOCK_EX)
+            result, calls = self.execute('handoff', 't1', '--from', 't2')
+            self.assertEqual(result.stderr, 'refused: t1 has an open session; quit it first '
+                                            '(its conversation is resumed afterwards)\n')
+            self.assertEqual([c[0] for c in calls], ['context', 'resolve-handoff'])
 
     def test_codex_uses_text_mode_by_default_with_an_explicit_fullscreen_escape(self):
         for args in ((), ('--text-terminal',)):
@@ -475,8 +591,8 @@ class BashLifecycleTests(unittest.TestCase):
         subprocess.run(['/bin/bash', '-n'], input=result.stdout, text=True, check=True)
 
     def test_every_command_has_its_own_help_with_options_and_an_example(self):
-        commands = ('init config doctor init-policy list completion help agent review apply destroy status stop '
-                    'prepare create engine build test serve health agent-smoke copy').split()
+        commands = ('init config doctor init-policy list completion help agent handoff review apply destroy status '
+                    'stop prepare create engine build test serve health agent-smoke copy').split()
         overview, _ = self.execute('help')
         for command in commands:
             with self.subTest(command=command):
@@ -517,7 +633,11 @@ class BashLifecycleTests(unittest.TestCase):
                  'COMP_WORDS=(localvm agent t2 cla); COMP_CWORD=3; _localvm; echo "${COMPREPLY[*]}"\n'
                  'COMP_WORDS=(localvm agent codex co); COMP_CWORD=3; _localvm; echo "${COMPREPLY[*]}"\n'
                  'COMP_WORDS=(localvm agent t2 --model x --e); COMP_CWORD=5; _localvm; echo "${COMPREPLY[*]}"\n'
-                 'COMP_WORDS=(localvm agent t2 --model c); COMP_CWORD=4; _localvm; echo "${COMPREPLY[*]}"\n')
+                 'COMP_WORDS=(localvm agent t2 --model c); COMP_CWORD=4; _localvm; echo "${COMPREPLY[*]}"\n'
+                 'COMP_WORDS=(localvm handoff co); COMP_CWORD=2; _localvm; echo "${COMPREPLY[*]}"\n'
+                 'COMP_WORDS=(localvm handoff codex --from ""); COMP_CWORD=4; _localvm; echo "${COMPREPLY[*]}"\n'
+                 'COMP_WORDS=(localvm handoff codex --note g); COMP_CWORD=4; _localvm; echo "${COMPREPLY[*]}"\n'
+                 'COMP_WORDS=(localvm handoff codex --from t1 --s); COMP_CWORD=5; _localvm; echo "${COMPREPLY[*]}"\n')
         env = {**clean_env(), 'PATH': f'{fake}:{clean_env()["PATH"]}', 'LOG': str(log)}
         (self.root / 'copy-input').touch()
         out = subprocess.run(['/bin/bash', '-c', probe], capture_output=True, text=True, env=env,
@@ -534,8 +654,13 @@ class BashLifecycleTests(unittest.TestCase):
         # The model is one free word: the value after --model is never completed nor taken for an agent.
         self.assertEqual(out[9], '--effort')
         self.assertEqual(out[10], '')
+        self.assertEqual(out[11], 'codex')
+        self.assertEqual(out[12], 't1 t2')
+        self.assertEqual(out[13], 'generate')
+        self.assertEqual(out[14], '--send')
         self.assertEqual(log.read_text().splitlines(), ['list --names', '--config f.json list --names',
-                                                       'list --names', 'list --names'])
+                                                       'list --names', 'list --names', 'list --names',
+                                                       'list --names'])
 
 
 if __name__ == '__main__':

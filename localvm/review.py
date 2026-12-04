@@ -137,8 +137,12 @@ def review_snapshot(directory: Path, state: dict, extra=()) -> bytes:
     state['review'] = {'patch': out.name, 'sha256': digest}
     if not patch:
         return f'localvm review {state["name"]} (snapshot)\nno code changes.'.encode()
+    # A handed-over instance starts from the same import: this review covers its predecessors' work too.
+    lineage = ''.join(f'handed over from {r["from"]} ({r["from_agent"]}): {r["files"]} '
+                      f'file{"s" * (r["files"] != 1)} carried ({directory / r["dir"] / "carried.diff"})\n'
+                      for r in state.get('handoffs', []) if r.get('carried'))
     return (f'localvm review {state["name"]} (snapshot)\n'
-            f'imported commit: {state["source_commit"]}\n'
+            f'imported commit: {state["source_commit"]}\n{lineage}'
             f'patch: {out}\n'
             f'files:\n{summary(patch)}\n\n{warning(patch, extra)}\n\n').encode() + patch
 
@@ -301,10 +305,15 @@ def apply_snapshot(directory: Path, state: dict, allow_controls: bool, replace: 
     # author/committer pair says exactly that. No signing program runs on the host.
     identity = {'GIT_AUTHOR_NAME': f'{state["agent"]} via localvm',
                 'GIT_AUTHOR_EMAIL': f'{state["agent"]}@localvm.invalid', **committer}
+    details = f'Instance: {state["name"]}\nReviewed patch: sha256:{state["review"]["sha256"]}'
+    lineage = [e for e in state.get('lineage', []) if e['name'] != state['name']]
+    if lineage:
+        details += '\nHanded over from: ' + ', '.join(f'{e["name"]} ({e["agent"]})' for e in lineage)
+    others = sorted({e['agent'] for e in lineage} - {state['agent']})
+    trailers = '\n'.join(f'Co-authored-by: {a} via localvm <{a}@localvm.invalid>' for a in others)
     commit = git(repo, 'commit-tree', '--no-gpg-sign', '-p', base,
-                 '-m', f'localvm: reviewed work from {state["name"]}',
-                 '-m', f'Instance: {state["name"]}\nReviewed patch: sha256:{state["review"]["sha256"]}',
-                 tree, env=identity).decode().strip()
+                 '-m', f'localvm: reviewed work from {state["name"]}', '-m', details,
+                 *(['-m', trailers] if trailers else []), tree, env=identity).decode().strip()
     done = set_branch(repo, target, commit, replace)
     return (f'{done}: the reviewed patch on the imported commit {base[:12]}.\n'
             'Your working tree, index and HEAD are unchanged.')
