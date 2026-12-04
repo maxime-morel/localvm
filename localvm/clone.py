@@ -139,11 +139,6 @@ def log(repo: Path, state: dict, commit: str) -> bytes:
                commit, *exclusions(state))
 
 
-def diff(repo: Path, state: dict, commit: str) -> bytes:
-    """Changes on the branch since it left the base, as Git shows them."""
-    return git(repo, *SAFE, 'diff', *DIFF, f'{state["base"]}...{commit}')
-
-
 def verify_start(repo: Path, state: dict) -> dict[str, str]:
     """After create: the VM's clone starts at the prepared commit. Returns the cloned branches."""
     fetch(repo, state['name'])

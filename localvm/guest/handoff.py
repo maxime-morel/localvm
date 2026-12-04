@@ -17,6 +17,7 @@ import tempfile
 
 COMMIT = re.compile(r'[0-9a-f]{40,64}')
 MAX_BUNDLE = 256 * 1024**2
+MAX_IDS = 10000
 ENV = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': '/nonexistent', 'GIT_CONFIG_GLOBAL': '/dev/null',
        'GIT_CONFIG_NOSYSTEM': '1', 'GIT_TERMINAL_PROMPT': '0', 'GIT_NO_REPLACE_OBJECTS': '1'}
 
@@ -43,8 +44,9 @@ def inspect(work: Path) -> dict:
               if b and b != branch]
     stash = bool(git(work, 'rev-parse', '--verify', '--quiet', 'refs/stash', check=False))
     # The root is the imported snapshot, not work: count only what came after it.
+    ids = git(work, 'rev-list', '--min-parents=1', f'--max-count={MAX_IDS}', head).split()
     return {'head': head, 'branch': branch, 'commits': int(git(work, 'rev-list', '--count', head)) - len(roots),
-            'other_branches': others, 'stash': stash}
+            'other_branches': others, 'stash': stash, 'ids': ids}
 
 
 def bundle(work: Path, out: Path) -> None:

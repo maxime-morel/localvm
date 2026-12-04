@@ -670,7 +670,8 @@ def project_operation(config, root, operation, args):
               f'adapter:   {adapter}\n'
               f'network:   {config.get("network_mode", "restricted")}'
               f'{" (TCP + UDP)" if config.get("network_udp") else " (TCP)"}\n'
-              f'controls:  {", ".join(review.extra_controls(config)) or "built-in list only"}')
+              f'controls:  {", ".join(review.extra_controls(config)) or "built-in list only"}\n'
+              f'apply:     {"one commit per review" if review.squash_default(config) else "one commit per VM commit"}')
     elif operation == 'init-guard':
         init_guard()
     elif operation == 'init-settings':
@@ -686,11 +687,12 @@ def project_operation(config, root, operation, args):
         list_instances(config, root)
 
 
-def review_operation(config, directory, state, pager):
+def review_operation(config, directory, state, pager, squash):
     quiet(config, directory, state)
     extra = review.extra_controls(config)
-    document = (review.review_snapshot(directory, state, extra) if state['mode'] == 'snapshot'
-                else review.review_clone(state, extra))
+    squash = squash or review.squash_default(config)
+    document = (review.review_snapshot(directory, state, extra, squash) if state['mode'] == 'snapshot'
+                else review.review_clone(directory, state, extra, squash))
     dev.save(directory, state)
     review.show(document, pager=pager)
     short = project.short(config, state['name'])
@@ -700,24 +702,19 @@ def review_operation(config, directory, state, pager):
         else:
             print(f'next: localvm destroy {short}')
     elif prompt.interactive() and prompt.ask('apply now? [y/N] ').lower() in ('y', 'yes'):
-        apply_operation(config, directory, state, False, '', False)
+        apply_operation(config, directory, state, False, '', False, False)
     else:
         print(f'next: localvm apply {short}')
 
 
-def apply_operation(config, directory, state, allow_controls, ref, replace):
+def apply_operation(config, directory, state, allow_controls, ref, replace, squash):
     if not state.get('review'):
         raise Refusal(f'nothing reviewed; run localvm review {project.short(config, state["name"])} first')
     # Clone mode names the VM branch, which the agent chose.
     print(dev.terminal_text(review.apply(directory, state, allow_controls, ref, replace,
-                                         review.extra_controls(config))))
-    branch = f'localvm/{state["name"]}'
-    # What review.applied() compares: the reviewed patch digest (snapshot) or the VM commit (clone).
-    commit = (state['review']['sha256'] if state['mode'] == 'snapshot'
-              else git(Path(state['repo']), 'rev-parse', '--verify', f'refs/heads/{branch}').decode().strip())
-    state['applied'] = {'branch': branch, 'commit': commit}
+                                         review.extra_controls(config), squash)))
     dev.save(directory, state)
-    print(f'next: git merge {branch}, then localvm destroy {project.short(config, state["name"])}')
+    print(f'next: git merge {state["applied"]["branch"]}, then localvm destroy {project.short(config, state["name"])}')
 
 
 def instance_operation(config, directory, state, operation, args):
@@ -852,10 +849,11 @@ def instance_operation(config, directory, state, operation, args):
             raise Refusal('agent smoke marker absent; no host fallback')
         print(state['agent'] + ': SANDBOX_AGENT_OK')
     elif operation == 'review':
-        review_operation(config, directory, state, pager=args != ['--no-pager'])
+        pager, squash = args
+        review_operation(config, directory, state, pager == 'true', squash == 'true')
     elif operation == 'apply':
-        allow_controls, ref, replace = args
-        apply_operation(config, directory, state, allow_controls == 'true', ref, replace == 'true')
+        allow_controls, ref, replace, squash = args
+        apply_operation(config, directory, state, allow_controls == 'true', ref, replace == 'true', squash == 'true')
     elif operation == 'delete-guard':
         delete_guard(config, directory, state, *args)
     elif operation == 'vm-exists':

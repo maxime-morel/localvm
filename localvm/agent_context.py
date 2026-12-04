@@ -30,7 +30,8 @@ def instructions(state, runner=''):
             f'The VM base is {state["base"]}; compare your work against that commit.',
             'Work on the current sandbox branch or create a task branch from it, not from a missing main.',
             'Both committed and uncommitted workspace edits are included in snapshot review.',
-            'A guest commit is fine, but does not apply anything on the host.',
+            'A guest commit does not apply anything on the host, but the operator usually keeps your commits:',
+            'each one becomes a host commit with your message, so commit coherent steps with clear messages.',
         ]
         received = [r for r in state.get('handoffs', []) if r.get('carried')]
         if received:
@@ -41,6 +42,7 @@ def instructions(state, runner=''):
     else:
         lines += [
             'Clone mode: commit completed work on a local VM branch; only commits are returned by review.',
+            'Each commit is re-created on the host with your message, so write clear commit messages.',
             'The read-only source mount is an input; work in the private clone workspace.',
         ]
     if runner:

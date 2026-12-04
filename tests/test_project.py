@@ -10,7 +10,7 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from localvm import host, project, vm as dev
+from localvm import host, project, review, vm as dev
 from localvm.snapshot import Refusal, clean_env, git
 from tests.support import CLI, Workspace, config_data, cwd, in_terminal, make_repo
 
@@ -148,7 +148,11 @@ class ConfigTests(unittest.TestCase):
                 self.path.write_text(json.dumps({**self.data, 'review': {'control_paths': value}}))
                 with self.assertRaises(Refusal):
                     project.load(self.path)
-        for value in ({}, [], {'control_paths': [], 'allow': ['AGENTS.md']}, {'allowed_paths': []}):
+        self.path.write_text(json.dumps({**self.data, 'review': {'squash': True}}))
+        self.assertTrue(review.squash_default(project.load(self.path)))
+        self.assertIn('apply:     one commit per review', self.cli('config').stdout)
+        for value in ({}, [], {'control_paths': [], 'allow': ['AGENTS.md']}, {'allowed_paths': []},
+                      {'squash': 'yes'}, {'squash': 1}):
             with self.subTest(review=value):
                 self.path.write_text(json.dumps({**self.data, 'review': value}))
                 with self.assertRaises(Refusal):
