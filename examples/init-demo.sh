@@ -30,11 +30,11 @@ import sys
 
 path, fragment = Path(sys.argv[1]), json.loads(Path(sys.argv[2]).read_text())
 data = json.loads(path.read_text())
-data['ports']['guest'] = fragment['ports']['guest']
+data['ports'].update(fragment['ports'])
 data.update(network=fragment['network'], adapter=fragment['adapter'])
 temporary = path.with_name(path.name + '.tmp')
 temporary.write_text(json.dumps(data, indent=2) + '\n')
 temporary.replace(path)
 PY
 "$checkout/bin/localvm" config >/dev/null
-echo "added the demo's guest port (9010), network and adapter to $config"
+echo "added the demo's guest port (9010), URL, network and adapter to $config"

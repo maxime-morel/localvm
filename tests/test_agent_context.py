@@ -1,4 +1,6 @@
 """Provider instructions and session-local adapter commands, without launching an agent or sbx."""
+import io
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -11,6 +13,9 @@ from unittest.mock import patch
 
 from localvm import agent_context, host, vm
 from localvm.snapshot import Refusal
+
+
+CONFIG = {'ports': {'guest': 9010, 'min': 18400, 'max': 18499}}
 
 
 class AgentContextTests(unittest.TestCase):
@@ -34,6 +39,26 @@ class AgentContextTests(unittest.TestCase):
         self.assertIn('only commits are returned', clone)
         self.assertNotIn('main branch is not guaranteed', clone)
 
+    def test_only_the_configured_commands_are_listed_with_the_operator_address(self):
+        text = agent_context.instructions(self.state, '/tmp/dev.py', ['build', 'test'], 'http://127.0.0.1:18400/docs')
+        self.assertIn('  test: python3 /tmp/dev.py test', text)
+        self.assertNotIn('dev.py serve', text)
+        self.assertNotIn('serve command', text)
+        self.assertNotIn('health command', text)
+        self.assertIn('Operator address: http://127.0.0.1:18400/docs (host loopback', text)
+        full = agent_context.instructions(self.state, '/tmp/dev.py', ['serve', 'health'], '127.0.0.1:18400')
+        self.assertIn('rebuild/restart with the serve command', full)
+        self.assertIn('Use the configured health command', full)
+
+    def test_the_app_address_is_announced_at_launch_only_when_ports_url_is_set(self):
+        for config, expected in ((CONFIG, ''),
+                                 ({'ports': {**CONFIG['ports'], 'url': 'http://{host}/'}},
+                                  'app: http://127.0.0.1:18400/ (after localvm serve)\n')):
+            with patch.object(vm, 'require_agent_auth'), patch.object(vm, 'envelope'), patch.object(vm, 'sbx'), \
+                    patch('sys.stdout', io.StringIO()) as out:
+                host.instance_operation(config, self.root, self.state, 'interactive', ['false', '', ''])
+            self.assertEqual(out.getvalue(), expected)
+
     def test_native_provider_overrides_preserve_literal_text_and_user_prompt(self):
         text = 'quotes " and newlines\n$(must-not-run) `must-not-run` — é 🚀'
         args = agent_context.arguments('codex', text)
@@ -43,7 +68,8 @@ class AgentContextTests(unittest.TestCase):
             state = {**self.state, 'agent': agent}
             with patch.object(vm, 'require_agent_auth'), patch.object(vm, 'envelope'), \
                     patch.object(vm, 'sbx') as sbx:
-                host.instance_operation({}, self.root, state, 'interactive', ['false', '', '', '--', 'literal prompt'])
+                host.instance_operation(CONFIG, self.root, state, 'interactive',
+                                        ['false', '', '', '--', 'literal prompt'])
             args = sbx.call_args.args
             self.assertEqual(args[:4], ('run', '--name', 'demo-t2', '--'))
             self.assertEqual(args[-2:], ('--', 'literal prompt'))
@@ -66,7 +92,7 @@ class AgentContextTests(unittest.TestCase):
             with self.subTest(model=model, effort=effort), self.assertRaises(Refusal):
                 agent_context.launch('codex', context, [], model=model, effort=effort)
         with patch.object(vm, 'require_agent_auth'), patch.object(vm, 'envelope'), patch.object(vm, 'sbx') as sbx:
-            host.instance_operation({}, self.root, {**self.state, 'agent': 'claude'}, 'interactive',
+            host.instance_operation(CONFIG, self.root, {**self.state, 'agent': 'claude'}, 'interactive',
                                     ['true', 'opus', '', '--', 'first'])
         args = sbx.call_args.args
         self.assertEqual(args[4], '--continue')
@@ -76,7 +102,7 @@ class AgentContextTests(unittest.TestCase):
         remote = Path('/tmp/localvm-session-' + uuid.uuid4().hex[:10])
         remote.mkdir()
         self.addCleanup(lambda: shutil.rmtree(remote, ignore_errors=True))
-        adapter = {'kind': 'commands', **{action: [sys.executable, '-c',
+        adapter = {'kind': 'commands', 'serve_timeout': 600, **{action: [sys.executable, '-c',
                    'from pathlib import Path;Path("preview-marker").write_text("fresh")']
                    for action in ('build', 'test', 'serve', 'health')}}
 
@@ -90,7 +116,7 @@ class AgentContextTests(unittest.TestCase):
             shutil.copyfile(args[1], args[2].split(':', 1)[1])
 
         with patch.object(vm, 'guest', side_effect=guest), patch.object(vm, 'sbx', side_effect=sbx):
-            with agent_context.session(self.root, self.state, adapter) as args:
+            with agent_context.session(self.root, self.state, adapter, '127.0.0.1:18400') as args:
                 text = tomllib.loads(args[1])['developer_instructions']
                 self.assertIn(f'python3 {remote}/dev.py serve', text)
                 self.assertIn('UID=', text)
@@ -105,10 +131,27 @@ class AgentContextTests(unittest.TestCase):
         self.assertFalse(remote.exists())
         self.assertFalse((self.work / 'AGENTS.override.md').exists())
 
+    def test_the_guest_runner_names_a_missing_command_and_explains_a_serve_timeout(self):
+        runner = self.root / 'runner'
+        runner.mkdir()
+        shutil.copyfile(vm.GUEST / 'commands.py', runner / 'commands.py')
+        (runner / 'sandbox_guest_common.py').write_text('def engine(host_id): return {}\n')
+        adapter = {'kind': 'commands', 'serve_timeout': 1,
+                   'serve': [sys.executable, '-c', 'import time; time.sleep(5)']}
+
+        def run(action):
+            return subprocess.run([sys.executable, str(runner / 'commands.py'), action, str(self.work), '',
+                                   json.dumps(adapter)], capture_output=True, text=True, timeout=30)
+        self.assertIn('no adapter.health in the project configuration', run('health').stderr)
+        timed_out = run('serve')
+        self.assertNotEqual(timed_out.returncode, 0)
+        self.assertIn('serve did not return within 1 s; start the app in the background (docker compose up -d, '
+                      'nohup ... &), or raise adapter.serve_timeout', timed_out.stderr)
+
     def test_untrusted_staging_path_is_never_used_or_removed(self):
         with patch.object(vm, 'guest', return_value=b'/tmp/../../unsafe') as guest, patch.object(vm, 'sbx') as sbx:
             with self.assertRaisesRegex(Refusal, 'unrecognized guest session'):
-                with agent_context.session(self.root, self.state, {'kind': 'commands'}):
+                with agent_context.session(self.root, self.state, {'kind': 'commands'}, '127.0.0.1:18400'):
                     pass
             self.assertEqual(guest.call_count, 1)
             sbx.assert_not_called()

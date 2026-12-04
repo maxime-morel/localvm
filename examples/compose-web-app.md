@@ -23,7 +23,7 @@ Edit that file. A Compose application typically needs its guest port, the regist
 and packages come from, and an adapter:
 
 ```json
-"ports": {"guest": 9010, "min": 18400, "max": 18499},
+"ports": {"guest": 9010, "min": 18400, "max": 18499, "url": "http://{host}/"},
 "network": {
   "mode": "restricted",
   "allow": [
@@ -66,7 +66,7 @@ localvm prepare --agent codex          # t1, the first free port of the range
 localvm create
 localvm copy ./data/runs/run-a vm:data/runs/
 localvm copy ./data/runs/run-b vm:data/runs/
-localvm serve                          # prints http://127.0.0.1:18400/
+localvm serve                          # prints ready: http://127.0.0.1:18400/
 localvm agent                          # opens Codex in t1
 ```
 

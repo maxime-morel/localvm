@@ -76,8 +76,9 @@ class DemoTests(unittest.TestCase):
         self.assertIn('It is minimal', result.stdout)
         # The demo's own needs come from examples/, not from the core template.
         demo = json.loads((CHECKOUT / 'examples/demo-config.json').read_text())
+        self.assertEqual(config['ports']['url'], 'http://{host}/')
         self.assertEqual((config['ports']['guest'], config['network']['allow'], config['adapter']),
-                         (9010, demo['network']['allow'], demo['adapter']))
+                         (9010, demo['network']['allow'], {**demo['adapter'], 'serve_timeout': 600}))
         template = json.loads(project.TEMPLATE.read_text())
         self.assertEqual((template['network'], 'adapter' in template), ({'mode': 'restricted', 'allow': []}, False))
         self.assertEqual(oct((space.projects / 'demo-clone.json').stat().st_mode & 0o777), '0o600')

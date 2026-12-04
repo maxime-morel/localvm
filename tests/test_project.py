@@ -134,7 +134,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(oct(copy.stat().st_mode & 0o777), '0o600')
         output = self.edit_config(json.dumps({**self.data, 'resources': {'cpus': 4, 'memory': '8g'}}))
         self.assertIn(f'editing the copy kept from the last edit: {copy}', output)
-        self.assertIn(f'saved: {self.path}\nt1 keeps its creation settings; review, adapter and new network '
+        self.assertIn(f'saved: {self.path}\nt1 keeps its creation settings; review, adapter, ports.url and new network '
                       'destinations apply now\n', output)
         self.assertFalse(copy.exists())
         self.assertEqual(project.load(self.path)['resources'], {'cpus': 4, 'memory': '8g'})
@@ -257,7 +257,7 @@ class ConfigTests(unittest.TestCase):
         self.assertIn('mode must be "snapshot" or "clone"', self.cli('config').stderr)
 
     def test_the_adapter_is_optional(self):
-        self.assertEqual(project.load(self.path)['adapter'], self.data['adapter'])
+        self.assertEqual(project.load(self.path)['adapter'], {**self.data['adapter'], 'serve_timeout': 600})
         bare = {k: v for k, v in self.data.items() if k != 'adapter'}
         self.path.write_text(json.dumps(bare))
         self.assertNotIn('adapter', project.load(self.path))
@@ -267,6 +267,32 @@ class ConfigTests(unittest.TestCase):
         self.path.write_text(json.dumps({**bare, 'adapter': {'kind': 'commands'}}))
         with self.assertRaises(Refusal):
             project.load(self.path)
+
+    def test_adapter_commands_are_optional_one_by_one_and_serve_has_a_bounded_timeout(self):
+        self.path.write_text(json.dumps({**self.data, 'adapter': {'kind': 'commands', 'test': ['make', 'test'],
+                                                                  'serve_timeout': 7200}}))
+        self.assertEqual(project.load(self.path)['adapter']['serve_timeout'], 7200)
+        self.assertIn('adapter:   test\n', self.cli('config').stdout)
+        self.assertIn(f'no adapter.health in {self.path}', self.cli('health', 't1').stderr)
+        for timeout in (59, 7201, True, '600', 600.0):
+            with self.subTest(timeout=timeout):
+                self.path.write_text(json.dumps({**self.data, 'adapter': {**self.data['adapter'],
+                                                                          'serve_timeout': timeout}}))
+                with self.assertRaisesRegex(Refusal, 'serve_timeout'):
+                    project.load(self.path)
+
+    def test_ports_url_is_optional_text_that_starts_with_a_scheme_and_host(self):
+        for url, address in (('http://{host}/docs', 'http://127.0.0.1:22010/docs'),
+                             ('postgresql://{host}/app', 'postgresql://127.0.0.1:22010/app')):
+            self.path.write_text(json.dumps({**self.data, 'ports': {**self.data['ports'], 'url': url}}))
+            self.assertEqual(project.address(project.load(self.path), 22010), address)
+        self.assertEqual(project.address({'ports': self.data['ports']}, 22010), '127.0.0.1:22010')
+        for url in ('{host}/docs', 'http://example.com/{host}', 'http://{host}/' + 'x' * 190, 'http://{host}/\x1b[2J',
+                    'HTTP://{host}/', '', 7, None):
+            with self.subTest(url=url):
+                self.path.write_text(json.dumps({**self.data, 'ports': {**self.data['ports'], 'url': url}}))
+                with self.assertRaises(Refusal):
+                    project.load(self.path)
 
     def test_init_writes_no_adapter_and_no_network(self):
         self.path.unlink()

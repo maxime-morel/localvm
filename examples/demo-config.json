@@ -1,5 +1,5 @@
 {
-  "ports": {"guest": 9010},
+  "ports": {"guest": 9010, "url": "http://{host}/"},
   "network": {
     "mode": "restricted",
     "allow": [
