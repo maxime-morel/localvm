@@ -222,8 +222,8 @@ class BashLifecycleTests(unittest.TestCase):
         result, calls = self.execute('handoff', 'codex', '--from', 't1', **new)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([c[0] for c in calls], expected)
-        self.assertEqual(calls[1], ['resolve-handoff', '', 'codex', 't1', 'false'])
-        self.assertEqual(calls[2], ['handoff-read', 'demo-t1', 'codex', '', '', '', '', ''])
+        self.assertEqual(calls[1], ['resolve-handoff', '', 'codex', 't1', 'false', 'false'])
+        self.assertEqual(calls[2], ['handoff-read', 'demo-t1', 'codex', '', 'false', '', '', '', ''])
         self.assertEqual(calls[-1], [*SESSION, *CODEX_TEXT_ARGS])
         self.assertIn('Opening codex in t9 (demo-t9).', result.stdout)
         self.assertIn('next: localvm review t9   (t1 keeps running; localvm stop t1 frees its memory)', result.stdout)
@@ -250,11 +250,15 @@ class BashLifecycleTests(unittest.TestCase):
         result, calls = self.execute('handoff', 't5', 'claude', '--from', 'demo-t1', '--note', 'generate', '--send',
                                      '--model', 'opus', '--effort', 'max', '--port', '18401', **new)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls[1], ['resolve-handoff', 't5', 'claude', 'demo-t1', 'true'])
-        self.assertEqual(calls[2], ['handoff-read', 'demo-t1', 'claude', '18401', 'generate', 'true', 'opus', 'max'])
+        self.assertEqual(calls[1], ['resolve-handoff', 't5', 'claude', 'demo-t1', 'true', 'false'])
+        self.assertEqual(calls[2], ['handoff-read', 'demo-t1', 'claude', '18401', 'false', 'generate', 'true', 'opus',
+                                    'max'])
         _, legacy = self.execute('handoff', 't5', '--agent', 'claude', '--from', 'demo-t1', '--note', 'generate',
                                  '--send', '--model', 'opus', '--effort', 'max', '--port', '18401', **new)
         self.assertEqual(legacy, calls)
+        _, calls = self.execute('handoff', 'codex', '--from', 't1', '--committed-only', **new)
+        self.assertEqual(calls[1], ['resolve-handoff', '', 'codex', 't1', 'false', 'true'])
+        self.assertEqual(calls[2], ['handoff-read', 'demo-t1', 'codex', '', 'true', '', '', '', ''])
 
     def test_handoff_refuses_bad_arguments_before_any_helper_call(self):
         cases = (('codex',), ('codex', 'claude', '--from', 't1'), ('codex', '--agent', 'codex', '--from', 't1'),

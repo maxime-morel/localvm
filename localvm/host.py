@@ -197,7 +197,7 @@ def resolve(config, root, action, value, agent, prepare_given):
     return instance, short, 'new' if not exists else 'existing'
 
 
-def resolve_handoff(config, root, value, agent, source_value, port_given):
+def resolve_handoff(config, root, value, agent, source_value, port_given, committed_only=False):
     """The target and the source of a handoff, checked before any lock or side effect."""
     source = project.expand(config, source_value)
     source_short = project.short(config, source)
@@ -209,10 +209,9 @@ def resolve_handoff(config, root, value, agent, source_value, port_given):
         raise Refusal(f'name the new agent or the target: localvm handoff codex --from {source_short}, '
                       f'or localvm handoff t1 --from {source_short}')
     short = project.short(config, target)
-    if config['mode'] == 'clone':
-        raise Refusal(f'handoff supports snapshot mode only; in clone mode:\n'
-                      f'  localvm review {source_short}, localvm apply {source_short}, git switch localvm/{source}, '
-                      f'then localvm agent {short} {agent or "codex"}')
+    if committed_only and config['mode'] != 'clone':
+        raise Refusal('--committed-only is for clone mode; a snapshot handoff reuses the import of '
+                      f'{source_short}')
     if target == source:
         raise Refusal(f'{short} cannot hand over to itself; name another target')
     for name in (source, target):
@@ -239,6 +238,8 @@ def resolve_handoff(config, root, value, agent, source_value, port_given):
                       f'{project.short(config, next_name(config, root))} {agent} --from {source_short}')
     if port_given:
         raise Refusal(f'--port is only for a new target; {short} keeps its port')
+    if committed_only:
+        raise Refusal(f'--committed-only is only for a new target; {short} keeps its clone')
     if existing['phase'] != 'ready':
         raise Refusal(f'{short} is {existing["phase"]}, not ready; run localvm create {short}')
     return target, short, 'existing', source, source_short
@@ -287,9 +288,37 @@ def prepare_state(config, directory, instance, agent, revision, port, committed_
     print(f'prepared {project.short(config, instance)} ({config["mode"]}, port {port}): {detail}')
 
 
-def handoff_read(config, root, instance, source_name, agent, port, choice, send, model, effort):
-    """Prepare a new target from the source's import, or check an existing one; then read the source's
-    work and run the note flow. A new target is removed again if anything fails before its VM exists."""
+def new_target(config, directory, instance, agent, port, source_dir, source, committed_only):
+    """The state of a new handoff target: the source's import (snapshot), or a clone of the checked-out
+    branch, with the checks of prepare (clone)."""
+    if config['mode'] == 'clone':
+        with port_lock():
+            prepare_state(config, directory, instance, agent, 'HEAD', choose_port(config, directory, port),
+                          committed_only)
+        return project.read_state(config, instance)[1]
+    archive_file = source_dir / 'source.tar'
+    project.no_links(archive_file)
+    data = archive_file.read_bytes()
+    if hashlib.sha256(data).hexdigest() != source['sha256']:
+        raise Refusal(f'{archive_file} changed on disk; no handoff')
+    with port_lock():
+        port = choose_port(config, directory, port)
+        directory.mkdir(mode=0o700)
+        try:
+            handoff.write_private(directory / 'source.tar', data)
+            state = initial_state(config, instance, agent, port)
+            state.update(workdir=dev.SNAPSHOT_WORK, **{k: source[k] for k in (
+                'source_commit', 'files', 'excluded', 'uncommitted_omitted', 'sha256')})
+            dev.save(directory, state)
+        except BaseException:
+            shutil.rmtree(directory)
+            raise
+    return state
+
+
+def handoff_read(config, root, instance, source_name, agent, port, committed_only, choice, send, model, effort):
+    """Prepare a new target, or check an existing one; then read the source's work and run the note flow.
+    A new target is removed again if anything fails before its VM exists."""
     directory = root / instance
     source_dir, source = project.read_state(config, source_name)
     if source['phase'] != 'ready':
@@ -300,30 +329,15 @@ def handoff_read(config, root, instance, source_name, agent, port, choice, send,
             raise Refusal(f'agent {agent} is not in "agents" of {config["config"]}')
         if directory.exists():
             raise Refusal('this name already has a state, even if removed; choose a new name')
-        archive_file = source_dir / 'source.tar'
-        project.no_links(archive_file)
-        data = archive_file.read_bytes()
-        if hashlib.sha256(data).hexdigest() != source['sha256']:
-            raise Refusal(f'{archive_file} changed on disk; no handoff')
-        with port_lock():
-            port = choose_port(config, directory, port)
-            directory.mkdir(mode=0o700)
-            try:
-                handoff.write_private(directory / 'source.tar', data)
-                state = initial_state(config, instance, agent, port)
-                state.update(workdir=dev.SNAPSHOT_WORK, **{k: source[k] for k in (
-                    'source_commit', 'files', 'excluded', 'uncommitted_omitted', 'sha256')})
-                dev.save(directory, state)
-            except BaseException:
-                shutil.rmtree(directory)
-                raise
+        state = new_target(config, directory, instance, agent, port, source_dir, source, committed_only)
     else:
         directory, state = project.read_state(config, instance)
         if dev.owned(directory, state).get('sessions'):
             raise Refusal(f'{project.short(config, instance)} has an open session; quit it first '
                           '(its conversation is resumed afterwards)')
         quiet(config, directory, state)
-        if state.get('sha256') != source['sha256']:
+        # Clone mode: both clones come from this project's repository, so they share its history.
+        if state['mode'] == 'snapshot' and state.get('sha256') != source['sha256']:
             raise Refusal(f'{project.short(config, instance)} and {project.short(config, source_name)} do not come '
                           'from the same import; handoff needs a common origin')
         dev.envelope(directory, state)
@@ -409,14 +423,22 @@ def delete_guard(config, directory, state, confirmation):
         repo = Path(state['repo'])
         clone.fetch(repo, state['name'])
         current = clone.new_work(repo, state)
-        if clone.vm_head(state) not in clone.branches(repo, state['name']).values():
+        head = clone.vm_head(state)
+        if head not in clone.branches(repo, state['name']).values():
             raise Refusal('the VM HEAD is not a fetched branch tip (detached?); its commits would be lost')
-        if not clone.vm_clean(state):
+        clean = clone.vm_clean(state)
+        unreviewed = current and (not reviewed or current != reviewed['branches'])
+        if not clean or unreviewed:
+            successor = handoff.clone_successor(directory.parent, state, current, head, clean)
+        if not successor and not clean:
             raise Refusal('the VM has uncommitted changes, lost on destroy; ask the agent to commit them and '
                           f'run localvm review {short} again, or discard them in localvm shell {short}')
-        if current and (not reviewed or current != reviewed['branches']):
+        if not successor and unreviewed:
             raise Refusal(f'the VM has commits you have not reviewed; run localvm review {short} again')
-    if not current:
+        if successor:
+            target = project.short(config, successor)
+            print(f'{short}: its work was handed over to {target}; review {target} instead.')
+    if not current and not successor:
         print(f'{short}: no code changes; review not required.')
     elif not successor and not review.applied(state):
         kept = (f'the reviewed patch stays in {directory / reviewed["patch"]}' if state['mode'] == 'snapshot'
@@ -659,8 +681,8 @@ def project_operation(config, root, operation, args):
         action, value, agent, prepare_given = args
         emit(*resolve(config, root, action, value, agent, prepare_given == 'true'))
     elif operation == 'resolve-handoff':
-        value, agent, source, port_given = args
-        emit(*resolve_handoff(config, root, value, agent, source, port_given == 'true'))
+        value, agent, source, port_given, committed_only = args
+        emit(*resolve_handoff(config, root, value, agent, source, port_given == 'true', committed_only == 'true'))
     elif operation == 'copy-name':
         emit(copying.selector(*args))
     elif operation == 'config':
@@ -905,7 +927,8 @@ def main(argv=None):
         prepare(config, directory, instance, agent, revision, port, committed_only == 'true')
         return
     if operation == 'handoff-read':
-        handoff_read(config, root, instance, *args)
+        source, agent, port, committed_only, *note = args
+        handoff_read(config, root, instance, source, agent, port, committed_only == 'true', *note)
         return
     directory, state = project.read_state(config, instance)
     instance_operation(config, directory, state, operation, args)

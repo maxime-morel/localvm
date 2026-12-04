@@ -130,6 +130,104 @@ class GuestScriptTests(unittest.TestCase):
                               'HEAD', head, '', 'handoff/x')
 
 
+def objects(work: Path) -> list[str]:
+    """Every file of a repository's object database."""
+    return sorted(str(p) for p in (work / '.git/objects').rglob('*') if p.is_file())
+
+
+class CloneGuestTests(unittest.TestCase):
+    """Two VM clones of one host repository, sharing its objects as sbx clones do; the host repository
+    stands for the read-only source mount."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.repo = make_repo(self.root / 'repo', {'app.py': 'print(1)\n', 'gone.txt': 'old\n',
+                                                   '.gitignore': 'build/\n'})
+        self.base = run(self.repo, 'rev-parse', 'HEAD')
+        self.source, self.target = self.root / 'source', self.root / 'target'
+        for work in (self.source, self.target):
+            git(self.root, 'clone', '-q', '--shared', str(self.repo), str(work))
+            for key, value in [('user.name', 'Sandbox developer'), ('user.email', 'agent@example.invalid')]:
+                git(work, 'config', key, value)
+
+    def host_fetch(self):
+        git(self.repo, 'fetch', '-q', str(self.source), '+refs/heads/*:refs/sandboxes/demo-t1/*')
+
+    def carry(self, head, branch='feature', save_ref=''):
+        (self.root / 'uncommitted.patch').write_bytes(guest.uncommitted(self.source, head))
+        return guest.import_clone(self.target, self.repo, f'refs/sandboxes/demo-t1/{branch}',
+                                  self.root / 'uncommitted.patch', head, branch, 'handoff/demo-t1', save_ref)
+
+    def test_the_branch_comes_from_the_mount_and_uncommitted_files_as_a_patch(self):
+        git(self.source, 'switch', '-q', '-c', 'feature')
+        (self.source / 'app.py').write_text('print(2)\n')
+        commit(self.source, 'one')
+        (self.source / 'new.py').write_text('x = 1\n')
+        commit(self.source, 'two')
+        (self.source / 'app.py').write_text('print(3)\n')
+        (self.source / 'gone.txt').unlink()
+        (self.source / 'untracked.txt').write_text('untracked\n')
+        (self.source / 'tool.bin').write_bytes(bytes(range(256)))
+        (self.source / 'build').mkdir()
+        (self.source / 'build/out.o').write_text('ignored\n')
+        facts = guest.inspect(self.source, self.base)
+        self.assertEqual((facts['branch'], facts['commits'], facts['other_branches']), ('feature', 2, ['main']))
+        self.assertEqual(facts['ids'], run(self.source, 'rev-list', 'HEAD', '^' + self.base).split())
+        self.host_fetch()
+        before = objects(self.source)
+        head = self.carry(facts['head'])
+        # Reading the uncommitted changes wrote nothing in the source.
+        self.assertEqual(objects(self.source), before)
+        self.assertEqual(head, facts['head'])
+        self.assertEqual(run(self.target, 'symbolic-ref', '--short', 'HEAD'), 'feature')
+        expected = {k: v for k, v in visible(self.source).items() if not k.startswith('build/')}
+        self.assertEqual(visible(self.target), expected)
+        self.assertEqual(run(self.target, 'status', '--porcelain'), run(self.source, 'status', '--porcelain'))
+        self.assertEqual(run(self.target, 'rev-parse', 'handoff/demo-t1'), head)
+        self.assertFalse(run(self.target, 'for-each-ref', 'refs/localvm/'))
+
+    def test_a_branch_that_moved_or_a_foreign_ref_is_refused_and_the_target_is_untouched(self):
+        git(self.source, 'switch', '-q', '-c', 'feature')
+        (self.source / 'app.py').write_text('print(2)\n')
+        first = commit(self.source, 'one')
+        (self.source / 'app.py').write_text('print(3)\n')
+        commit(self.source, 'two')
+        self.host_fetch()
+        (self.target / 'app.py').write_text('target edit\n')
+        before = visible(self.target)
+        with self.assertRaisesRegex(RuntimeError, 'no longer at the expected commit'):
+            self.carry(first)
+        for ref in ('refs/heads/main', 'refs/sandboxes/demo-t1/../../heads/main', 'refs/sandboxes/demo-t1/a:b'):
+            with self.subTest(ref=ref), self.assertRaisesRegex(RuntimeError, 'unexpected source ref'):
+                guest.import_clone(self.target, self.repo, ref, self.root / 'uncommitted.patch', first, 'feature',
+                                   'handoff/demo-t1')
+        self.assertEqual(visible(self.target), before)
+        self.assertFalse(run(self.target, 'for-each-ref', 'refs/localvm/'))
+
+    def test_a_return_saves_the_target_and_reports_what_it_did_since(self):
+        handed = run(self.target, 'rev-parse', 'HEAD')
+        self.assertEqual(guest.since(self.target, handed), {'known': True, 'commits': 0, 'subjects': [],
+                                                             'dirty': False})
+        (self.target / 'app.py').write_text('target commit\n')
+        previous = commit(self.target, 'Target kept going')
+        (self.target / 'notes.txt').write_text('untracked\n')
+        self.assertEqual(guest.since(self.target, handed), {'known': True, 'commits': 1,
+                                                             'subjects': ['Target kept going'], 'dirty': True})
+        self.assertEqual(guest.since(self.target, 'f' * 40), {'known': False})
+        git(self.source, 'switch', '-q', '-c', 'feature')
+        (self.source / 'app.py').write_text('source\n')
+        head = commit(self.source, 'source work')
+        self.host_fetch()
+        self.carry(head, save_ref='refs/localvm/before-handoff-1')
+        saved = 'refs/localvm/before-handoff-1'
+        self.assertEqual(run(self.target, 'rev-parse', saved + '^'), previous)
+        self.assertEqual(run(self.target, 'show', saved + ':notes.txt'), 'untracked')
+        self.assertEqual((self.target / 'app.py').read_text(), 'source\n')
+        self.assertFalse((self.target / 'notes.txt').exists())
+
+
 class FakeVMs:
     """VMs as local folders: guest commands run here with their VM paths mapped to these folders."""
 
@@ -256,7 +354,7 @@ class HandoffFlowTests(unittest.TestCase):
         """handoff-read, then the creation steps of bin/localvm for a new target, or carry for an existing one."""
         full = 'fixture-' + target
         new = not (self.root / full / 'state.json').exists()
-        _, out = self.quietly(host.handoff_read, self.config, self.root, full, 'fixture-' + source, agent, '',
+        _, out = self.quietly(host.handoff_read, self.config, self.root, full, 'fixture-' + source, agent, '', False,
                               note, send, model, effort)
         directory, state = project.read_state(self.config, full)
         if new:
@@ -344,18 +442,19 @@ class HandoffFlowTests(unittest.TestCase):
         self.ready('t1')
         with patch.object(dev, 'diff', side_effect=Refusal('patch exceeds 32 MiB; inspect inside VM')):
             with self.assertRaisesRegex(Refusal, '32 MiB'):
-                self.quietly(host.handoff_read, self.config, self.root, 'fixture-t2', 'fixture-t1', 'codex', '',
+                self.quietly(host.handoff_read, self.config, self.root, 'fixture-t2', 'fixture-t1', 'codex', '', False,
                              'none', '', '', '')
         self.assertFalse((self.root / 'fixture-t2').exists())
         # The source's archive is checked before it is copied.
         (self.root / 'fixture-t1/source.tar').write_bytes(b'changed')
         with self.assertRaisesRegex(Refusal, 'changed on disk'):
-            host.handoff_read(self.config, self.root, 'fixture-t2', 'fixture-t1', 'codex', '', 'none', '', '', '')
+            host.handoff_read(self.config, self.root, 'fixture-t2', 'fixture-t1', 'codex', '', False, 'none', '', '',
+                              '')
         self.assertFalse((self.root / 'fixture-t2').exists())
 
     def test_ready_refuses_until_the_carry_succeeds(self):
         self.ready('t1')
-        self.quietly(host.handoff_read, self.config, self.root, 'fixture-t2', 'fixture-t1', 'codex', '',
+        self.quietly(host.handoff_read, self.config, self.root, 'fixture-t2', 'fixture-t1', 'codex', '', False,
                      'none', '', '', '')
         directory, state = project.read_state(self.config, 'fixture-t2')
         state.update(phase='created', id='id-x')
@@ -376,7 +475,7 @@ class HandoffFlowTests(unittest.TestCase):
         commit(self.vms.work('fixture-t2'), 'codex work')
         self.vms.sessions['fixture-t1'] = 1
         with self.assertRaisesRegex(Refusal, 't1 has an open session; quit it first'):
-            host.handoff_read(self.config, self.root, 'fixture-t1', 'fixture-t2', '', '', 'none', '', '', '')
+            host.handoff_read(self.config, self.root, 'fixture-t1', 'fixture-t2', '', '', False, 'none', '', '', '')
         self.vms.sessions.clear()
         out = self.hand_over('t1', 't2', agent='')
         self.assertIn('Hand over t2 (codex) back to t1 (claude).', out)
@@ -399,7 +498,7 @@ class HandoffFlowTests(unittest.TestCase):
         state['sha256'] = 'f' * 64
         dev.save(directory, state)
         with self.assertRaisesRegex(Refusal, 't1 and t2 do not come from the same import'):
-            host.handoff_read(self.config, self.root, 'fixture-t1', 'fixture-t2', '', '', 'none', '', '', '')
+            host.handoff_read(self.config, self.root, 'fixture-t1', 'fixture-t2', '', '', False, 'none', '', '', '')
 
     def test_a_generated_note_is_read_edited_and_sent_once_as_the_first_message(self):
         self.ready('t1')
@@ -537,6 +636,223 @@ class HandoffFlowTests(unittest.TestCase):
         self.assertIn('codex (from t1)', out.splitlines()[2])
 
 
+class CloneVMs(FakeVMs):
+    """Clone VMs as local clones of the host repository sharing its objects, as sbx makes them. Their
+    workspace path is the repository's own, and the read-only source mount is the repository itself."""
+
+    def __init__(self, root: Path, repo: Path):
+        super().__init__(root)
+        self.repo = repo
+
+    def work(self, name):
+        return self.root / name / 'clone'
+
+    def create(self, name):
+        work = self.work(name)
+        work.parent.mkdir(parents=True)
+        git(work.parent, 'clone', '-q', '--shared', str(self.repo), str(work))
+        for key, value in [('user.name', 'Sandbox developer'), ('user.email', 'agent@example.invalid')]:
+            git(work, 'config', key, value)
+        return work
+
+    def local(self, name, value):
+        if value.startswith(dev.CLONE_SOURCE):
+            return str(self.repo) + value[len(dev.CLONE_SOURCE):]
+        if value == str(self.repo) or value.startswith(str(self.repo) + '/'):
+            return str(self.work(name)) + value[len(str(self.repo)):]
+        return super().local(name, value)
+
+    def guest(self, state, *command, capture=True, timeout=120, workdir=None, output_limit=None):
+        if command[0] != 'git':
+            return super().guest(state, *command, capture=capture, timeout=timeout, workdir=workdir,
+                                 output_limit=output_limit)
+        self.calls.append((state['name'], command, {}))
+        return subprocess.run([*(self.local(state['name'], c) for c in command)], capture_output=True,
+                              check=True).stdout
+
+    def fetch(self, repo, name):
+        """sbx's fetch through the sandbox-<name> remote, as a plain local fetch."""
+        self.calls.append(('fetch', (name,), {}))
+        git(repo, 'fetch', '-q', str(self.work(name)), f'+refs/heads/*:refs/sandboxes/{name}/*')
+
+    @contextlib.contextmanager
+    def active(self):
+        with super().active(), patch.object(handoff.clone, 'fetch', self.fetch):
+            yield
+
+
+class CloneHandoffFlowTests(unittest.TestCase):
+    def setUp(self):
+        self.space = Workspace(self)
+        self.repo = make_repo(self.space.root / 'repo', {'app.py': 'print(1)\n', 'AGENTS.md': 'rules\n',
+                                                         '.gitignore': 'build/\n'})
+        self.config = project.load(self.space.write_config(config_data(self.repo, mode='clone')))
+        self.root = Path(self.config['state_root'])
+        project.private(self.root)
+        self.vms = CloneVMs(self.space.root / 'vms', self.repo)
+        context = self.vms.active()
+        context.__enter__()
+        self.addCleanup(context.__exit__, None, None, None)
+        asked = patch.object(handoff.prompt, 'ask', side_effect=AssertionError('unexpected question'))
+        asked.start()
+        self.addCleanup(asked.stop)
+
+    quietly = HandoffFlowTests.quietly
+    state = HandoffFlowTests.state
+
+    def ready(self, name, agent='claude'):
+        """A ready clone instance whose VM is a real clone of the repository."""
+        full = 'fixture-' + name
+        self.quietly(host.prepare, self.config, self.root / full, full, agent, 'HEAD', '', False)
+        directory, state = project.read_state(self.config, full)
+        self.vms.create(full)
+        state.update(phase='created', id='id-' + full)
+        host.seed(directory, state)
+        state['phase'] = 'ready'
+        dev.save(directory, state)
+        return state
+
+    def hand_over(self, target, source, agent='codex', committed_only=False):
+        """handoff-read, then the steps of bin/localvm: sbx creates the clone of a new target, then seed,
+        carry and ready; an existing target only carries."""
+        full = 'fixture-' + target
+        new = not (self.root / full / 'state.json').exists()
+        _, out = self.quietly(host.handoff_read, self.config, self.root, full, 'fixture-' + source, agent, '',
+                              committed_only, 'none', '', '', '')
+        directory, state = project.read_state(self.config, full)
+        if new:
+            handoff.clone.check_start(self.repo, state)
+            self.vms.create(full)
+            state.update(phase='created', id='id-' + full)
+            dev.save(directory, state)
+            host.seed(directory, state)
+        _, carried = self.quietly(host.instance_operation, self.config, directory, state, 'carry', [])
+        if new:
+            host.instance_operation(self.config, directory, state, 'ready', [])
+        return out + carried
+
+    def work_in(self, name, files, message, branch=None):
+        work = self.vms.work('fixture-' + name)
+        if branch:
+            git(work, 'switch', '-q', '-c', branch)
+        for path, content in files.items():
+            (work / path).write_text(content)
+        return commit(work, message)
+
+    def test_a_new_clone_target_carries_the_branch_and_one_review_covers_both_agents(self):
+        self.ready('t1')
+        self.work_in('t1', {'app.py': 'print(2)\n'}, 'Claude starts', branch='feature')
+        head = self.work_in('t1', {'notes.md': 'plan\n'}, 'Claude goes on')
+        source = self.vms.work('fixture-t1')
+        (source / 'app.py').write_text('print("uncommitted")\n')
+        (source / 'todo.txt').write_text('untracked\n')
+        # The operator commits on the host after t1 was created: t2 starts from that commit.
+        (self.repo / 'host.txt').write_text('host\n')
+        host_commit = commit(self.repo, 'Host commit after t1')
+        out = self.hand_over('t2', 't1')
+        self.assertIn('Carried over: 2 commits on branch feature, 2 uncommitted files.', out)
+        self.assertIn('Clone mode reviews commits only: the uncommitted files are not reviewed until an agent '
+                      'commits them.', out)
+        self.assertIn("Carried t1's work into t2 (tag handoff/fixture-t1).", out)
+        target_dir, target = project.read_state(self.config, 'fixture-t2')
+        self.assertEqual((target['phase'], target['base'], target['branch']), ('ready', host_commit, 'main'))
+        record = target['handoffs'][0]
+        self.assertEqual((record['head'], record['branch'], record['commits'], record['uncommitted_files']),
+                         (head, 'feature', 2, 2))
+        self.assertEqual(sorted(p.name for p in (target_dir / 'handoffs/1').iterdir()), ['uncommitted.patch'])
+        self.assertEqual(set(record['authors'].values()), {'fixture-t1'})
+        work = self.vms.work('fixture-t2')
+        self.assertEqual(visible(work), visible(source))
+        self.assertEqual(run(work, 'rev-parse', 'HEAD'), head)
+        self.assertIn('Its uncommitted files were carried over uncommitted', agent_context.instructions(target))
+        self.work_in('t2', {'app.py': 'print(3)\n'}, 'Codex finishes')
+        document = review.review_clone(target_dir, target).decode()
+        self.assertIn(f'handed over from fixture-t1 (claude) at {head}\n', document)
+        self.assertIn('3 commits, applied one by one:', document)
+        for line in ('fixture-t1 (claude)  Claude starts', 'fixture-t1 (claude)  Claude goes on',
+                     'fixture-t2 (codex)  Codex finishes'):
+            self.assertIn(line, document)
+        self.assertNotIn('host.txt', document)
+        self.quietly(review.apply, target_dir, target, False, '')
+        log = run(self.repo, 'log', '--reverse', '--format=%an|%s', 'localvm/fixture-t2', '^' + host_commit)
+        self.assertEqual(log.split('\n'), ['claude via localvm|Claude starts', 'claude via localvm|Claude goes on',
+                                           'codex via localvm|Codex finishes'])
+
+    def test_a_dirty_host_tree_needs_committed_only_and_a_detached_source_is_refused(self):
+        self.ready('t1')
+        (self.repo / 'app.py').write_text('operator edit\n')
+        with self.assertRaisesRegex(Refusal, 'working tree is dirty; commit first, or pass --committed-only'):
+            self.hand_over('t2', 't1')
+        self.assertFalse((self.root / 'fixture-t2').exists())
+        self.assertIn('Carried over: 0 commits on branch main', self.hand_over('t2', 't1', committed_only=True))
+        self.assertTrue(self.state('t2')['committed_only'])
+        git(self.vms.work('fixture-t1'), 'switch', '-q', '--detach')
+        with self.assertRaisesRegex(Refusal, 't1 has a detached HEAD; clone mode carries a branch'):
+            self.hand_over('t3', 't1', committed_only=True)
+        self.assertFalse((self.root / 'fixture-t3').exists())
+
+    def test_the_carry_refuses_a_source_branch_that_moved_since_the_read(self):
+        self.ready('t1')
+        self.work_in('t1', {'app.py': 'print(2)\n'}, 'one')
+        self.quietly(host.handoff_read, self.config, self.root, 'fixture-t2', 'fixture-t1', 'codex', '', False,
+                     'none', '', '', '')
+        directory, state = project.read_state(self.config, 'fixture-t2')
+        self.vms.create('fixture-t2')
+        state.update(phase='created', id='id-fixture-t2')
+        host.seed(directory, state)
+        self.work_in('t1', {'app.py': 'print(3)\n'}, 'two')
+        self.vms.fetch(self.repo, 'fixture-t1')  # A review of t1 meanwhile.
+        with self.assertRaisesRegex(Refusal, 'refs/sandboxes/fixture-t1/main moved since the handoff read'):
+            host.instance_operation(self.config, directory, state, 'carry', [])
+        with self.assertRaisesRegex(Refusal, 'carry failed'):
+            host.instance_operation(self.config, directory, state, 'ready', [])
+
+    def test_the_return_direction_reports_new_commits_saves_the_target_and_resumes(self):
+        self.ready('t1')
+        handed = self.work_in('t1', {'app.py': 'print(2)\n'}, 'Claude work', branch='feature')
+        self.hand_over('t2', 't1')
+        self.work_in('t1', {'app.py': 'print("t1 kept going")\n'}, 'Claude kept \x1b[31mgoing')
+        head = self.work_in('t2', {'tests.py': 'pass\n'}, 'Codex work')
+        out = self.hand_over('t1', 't2', agent='')
+        self.assertIn('Hand over t2 (codex) back to t1 (claude).', out)
+        self.assertIn('t1 changed after its handoff to t2: 1 commit ("Claude kept \\u001b[31mgoing").', out)
+        self.assertIn("t1's current work will be saved in its VM as refs/localvm/before-handoff-1.", out)
+        work = self.vms.work('fixture-t1')
+        self.assertEqual(run(work, 'rev-parse', 'HEAD'), head)
+        self.assertEqual(run(work, 'rev-parse', 'refs/localvm/before-handoff-1^^'), handed)
+        t1 = self.state('t1')
+        self.assertTrue(t1['session_once']['resume'])
+        self.assertEqual([e['name'] for e in t1['lineage']], ['fixture-t1', 'fixture-t2'])
+        self.assertEqual(review.carried_authors(t1)[handed], 'fixture-t1')
+        self.assertEqual(review.carried_authors(t1)[head], 'fixture-t2')
+
+    def destroy(self, name):
+        directory, state = project.read_state(self.config, 'fixture-' + name)
+        with patch.object(host, 'confirm_delete'), patch.object(dev, 'names', return_value=[state['name']]):
+            return self.quietly(host.delete_guard, self.config, directory, state, name)[1]
+
+    def test_the_source_may_be_destroyed_without_review_only_while_its_work_is_the_carried_one(self):
+        self.ready('t1')
+        self.work_in('t1', {'app.py': 'print(2)\n'}, 'one', branch='feature')
+        source = self.vms.work('fixture-t1')
+        (source / 'todo.txt').write_text('carried, uncommitted\n')
+        self.hand_over('t2', 't1')
+        self.assertIn('t1: its work was handed over to t2; review t2 instead.', self.destroy('t1'))
+        (source / 'todo.txt').write_text('changed after the handoff\n')
+        with self.assertRaisesRegex(Refusal, 'uncommitted changes, lost on destroy'):
+            self.destroy('t1')
+        (source / 'todo.txt').unlink()
+        self.assertIn('handed over to t2', self.destroy('t1'))
+        self.work_in('t1', {'app.py': 'print(3)\n'}, 'two')
+        with self.assertRaisesRegex(Refusal, 'commits you have not reviewed'):
+            self.destroy('t1')
+        git(source, 'reset', '-q', '--hard', 'HEAD^')
+        self.work_in('t1', {'other.txt': 'x\n'}, 'elsewhere', branch='other')
+        git(source, 'switch', '-q', 'feature')
+        with self.assertRaisesRegex(Refusal, 'commits you have not reviewed'):
+            self.destroy('t1')
+
+
 class ResolveTests(unittest.TestCase):
     def setUp(self):
         self.space = Workspace(self)
@@ -581,13 +897,17 @@ class ResolveTests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.root.iterdir()),
                          ['fixture-t1', 'fixture-t2', 'fixture-t3', 'fixture-t4'])
 
-    def test_clone_mode_is_refused_with_the_manual_path(self):
-        config = project.load(self.space.write_config({**self.data, 'mode': 'clone'}))
-        with self.assertRaises(Refusal) as refused:
-            host.resolve_handoff(config, self.root, '', 'codex', 't1', False)
-        self.assertEqual(str(refused.exception), 'handoff supports snapshot mode only; in clone mode:\n'
-                         '  localvm review t1, localvm apply t1, git switch localvm/fixture-t1, '
-                         'then localvm agent t1 codex')
+    def test_committed_only_is_for_a_new_target_in_clone_mode(self):
+        with self.assertRaisesRegex(Refusal, '--committed-only is for clone mode; a snapshot handoff reuses the '
+                                             'import of t1'):
+            host.resolve_handoff(self.config, self.root, '', 'codex', 't1', False, True)
+        self.config = project.load(self.space.write_config({**self.data, 'mode': 'clone'}))
+        self.save('fixture-t1')
+        self.save('fixture-t2', agent='codex')
+        self.assertEqual(host.resolve_handoff(self.config, self.root, '', 'codex', 't1', False, True)[:3],
+                         ('fixture-t3', 't3', 'new'))
+        with self.assertRaisesRegex(Refusal, '--committed-only is only for a new target; t2 keeps its clone'):
+            host.resolve_handoff(self.config, self.root, 't2', '', 't1', False, True)
 
 
 class ApplyLineageTests(unittest.TestCase):

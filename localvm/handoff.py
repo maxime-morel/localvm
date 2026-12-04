@@ -1,11 +1,12 @@
 # Copyright (c) 2026 Maxime Morel-Bailly
 # SPDX-License-Identifier: MIT
-"""Hand an instance's work over to another instance of the same import (snapshot mode).
+"""Hand an instance's work over to another instance of the same project.
 
-The source is only read. Its branch travels as a Git bundle and its uncommitted changes as a patch,
-opaque bytes for the host that never touch the operator's repository. The target's own review then
-covers both agents' work since the original import. An optional note, written by the source's agent,
-becomes the target's first message.
+The source is only read. Its uncommitted changes travel as a patch. Its branch travels as a Git bundle
+in snapshot mode, opaque bytes for the host that never touch the operator's repository; in clone mode,
+the host fetches it from the source as review does, and the target fetches it from the read-only
+source mount. The target's own review then covers both agents' work. An optional note, written by the
+source's agent, becomes the target's first message.
 """
 from __future__ import annotations
 
@@ -20,10 +21,11 @@ import shlex
 import shutil
 import subprocess
 
-from localvm import agent_context, project, prompt, review, vm as dev
+from localvm import agent_context, clone, project, prompt, review, vm as dev
 from localvm.snapshot import Refusal, clean_env
 
 BUNDLE_LIMIT = 256 * 1024**2
+PATCH_LIMIT = 32 * 1024**2
 NOTE_CAPTURE = 64 * 1024
 NOTE_SEND = 16 * 1024
 NOTE_TIMEOUT = 300
@@ -114,8 +116,14 @@ def staging(state):
             print(f'note: handoff staging remains in {state["name"]}:{remote}')
 
 
+def known_commits(state) -> list[str]:
+    """Clone mode: the commits an instance started from; its work is what none of them has."""
+    return sorted({state['base'], *state['initial'].values()}) if state['mode'] == 'clone' else []
+
+
 def inspect(source, remote) -> dict:
-    facts = json.loads(dev.guest(source, 'python3', remote + '/handoff.py', 'inspect', dev.SNAPSHOT_WORK))
+    facts = json.loads(dev.guest(source, 'python3', remote + '/handoff.py', 'inspect', source['workdir'],
+                                 *known_commits(source)))
     if (not isinstance(facts, dict) or not COMMIT.fullmatch(str(facts.get('head')))
             or not (facts.get('branch') is None or BRANCH.fullmatch(str(facts['branch'])))
             or type(facts.get('commits')) is not int or facts['commits'] < 0
@@ -150,6 +158,47 @@ def changed_paths(before: bytes, after: bytes) -> list[str]:
     return sorted(path for path in old.keys() | new.keys() if old.get(path) != new.get(path))
 
 
+def uncommitted_of(state, remote, head: str) -> bytes:
+    """Clone mode: the VM's uncommitted changes against head, untracked files included."""
+    return dev.guest(state, 'python3', remote + '/handoff.py', 'uncommitted', state['workdir'], head,
+                     output_limit=PATCH_LIMIT, timeout=300)
+
+
+def clone_source(source, remote, short: str) -> tuple[dict, bytes]:
+    """Clone mode: the source's facts and uncommitted changes, once the host holds its branch, fetched
+    through the checked sbx remote; the target fetches that branch from the read-only mount."""
+    facts = inspect(source, remote)
+    uncommitted = uncommitted_of(source, remote, facts['head'])
+    repo = Path(source['repo'])
+    clone.fetch(repo, source['name'])
+    if not facts['branch']:
+        raise Refusal(f'{short} has a detached HEAD; clone mode carries a branch: ask its agent to '
+                      'switch to a branch (git switch -c NAME), then hand over again')
+    if clone.branches(repo, source['name']).get(facts['branch']) != facts['head']:
+        raise Refusal(f'the branch of {short} moved while it was read; hand over again')
+    return facts, uncommitted
+
+
+def changed_since(state, head: str) -> str:
+    """Clone mode, before a return: what the target did after handing over head, in one line."""
+    with staging(state) as remote:
+        facts = json.loads(dev.guest(state, 'python3', remote + '/handoff.py', 'since', state['workdir'], head))
+    if not isinstance(facts, dict) or facts.get('known') is not True:
+        return 'its history no longer holds what it handed over'
+    count = facts.get('commits')
+    subjects = facts.get('subjects')
+    if (type(count) is not int or count < 0 or not isinstance(subjects, list)
+            or not all(isinstance(s, str) for s in subjects)):
+        raise Refusal('unrecognized handoff report from the target VM')
+    parts = []
+    if count:
+        shown = ', '.join(json.dumps(s[:80], ensure_ascii=True) for s in subjects[:10])
+        parts.append(f'{plural(count, "commit")} ({shown}{", ..." if count > len(subjects[:10]) else ""})')
+    if facts.get('dirty'):
+        parts.append('uncommitted changes')
+    return ' and '.join(parts)
+
+
 def read(config, directory, state, source_dir, source, new: bool) -> dict:
     """Read the source's work into private files and a pending record of the target. Nothing is written
     in the source; a running agent session there keeps working."""
@@ -164,33 +213,42 @@ def read(config, directory, state, source_dir, source, new: bool) -> dict:
         print(f'Hand over {source_short} ({source["agent"]}) {back}to {short} ({state["agent"]}).')
     if info.get('sessions'):
         print(f"{source_short}'s session is open: its work is carried over as it is now.")
+    folder = directory / 'handoffs' / str(number)
+    extra = {}
     with staging(source) as remote:
-        facts = inspect(source, remote)
-        carried = dev.diff(source)
-        uncommitted = dev.changes_since(source, facts['head'])
-        dev.guest(source, 'python3', remote + '/handoff.py', 'bundle', dev.SNAPSHOT_WORK, remote + '/source.bundle',
-                  timeout=600)
-        folder = directory / 'handoffs' / str(number)
-        project.no_links(folder)
-        folder.mkdir(parents=True, mode=0o700)
-        bundle = folder / 'source.bundle'
-        # Streamed with a hard limit, as copy does, instead of letting sbx cp fill the host disk.
-        with private_file(bundle) as out:
-            dev.sbx('exec', source['name'], 'cat', remote + '/source.bundle', stdout_file=out,
-                    output_limit=BUNDLE_LIMIT, timeout=1800)
+        if source['mode'] == 'clone':
+            facts, uncommitted = clone_source(source, remote, source_short)
+            project.no_links(folder)
+            folder.mkdir(parents=True, mode=0o700)
+        else:
+            facts = inspect(source, remote)
+            carried = dev.diff(source)
+            uncommitted = dev.changes_since(source, facts['head'])
+            dev.guest(source, 'python3', remote + '/handoff.py', 'bundle', dev.SNAPSHOT_WORK,
+                      remote + '/source.bundle', timeout=600)
+            project.no_links(folder)
+            folder.mkdir(parents=True, mode=0o700)
+            bundle = folder / 'source.bundle'
+            # Streamed with a hard limit, as copy does, instead of letting sbx cp fill the host disk.
+            with private_file(bundle) as out:
+                dev.sbx('exec', source['name'], 'cat', remote + '/source.bundle', stdout_file=out,
+                        output_limit=BUNDLE_LIMIT, timeout=1800)
+            extra = {'diff_sha256': write_private(folder / 'carried.diff', carried),
+                     'bundle_sha256': file_sha256(bundle), 'files': len(files_of(carried))}
     record = {'from': source['name'], 'from_agent': source['agent'],
               'at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
-              'direction': 'new' if new else 'return', 'dir': f'handoffs/{number}',
-              'diff_sha256': write_private(folder / 'carried.diff', carried),
-              'bundle_sha256': file_sha256(bundle),
+              'direction': 'new' if new else 'return', 'dir': f'handoffs/{number}', **extra,
               'patch_sha256': write_private(folder / 'uncommitted.patch', uncommitted),
               'head': facts['head'], 'branch': facts['branch'], 'commits': facts['commits'],
-              'files': len(files_of(carried)), 'uncommitted_files': len(files_of(uncommitted)),
+              'uncommitted_files': len(files_of(uncommitted)),
               'other_branches': facts['other_branches'], 'lineage': lineage_of(source), 'carried': False,
               'authors': authors(source, facts['ids'])}
     where = f'on branch {facts["branch"]}' if facts['branch'] else 'on a detached HEAD'
     print(f'Carried over: {plural(facts["commits"], "commit")} {where}, '
           f'{plural(record["uncommitted_files"], "uncommitted file")}.')
+    if source['mode'] == 'clone' and record['uncommitted_files']:
+        print('Clone mode reviews commits only: the uncommitted files are not reviewed until an agent '
+              'commits them.')
     left = []
     if facts['other_branches']:
         names = ', '.join(json.dumps(b, ensure_ascii=True)[1:-1] for b in facts['other_branches'][:10])
@@ -201,7 +259,11 @@ def read(config, directory, state, source_dir, source, new: bool) -> dict:
     print(f'Not carried: {", ".join(left)}; use localvm copy if needed.')
     if not new:
         returned = [r for r in source.get('handoffs', []) if r.get('from') == state['name'] and r.get('carried')]
-        if returned:
+        if returned and state['mode'] == 'clone':
+            changes = changed_since(state, returned[-1]['head'])
+            if changes:
+                print(f'{short} changed after its handoff to {source_short}: {changes}.')
+        elif returned:
             before = verified(record_dir(source_dir, returned[-1]) / 'carried.diff', returned[-1]['diff_sha256'])
             paths = changed_paths(before, dev.diff(state))
             if paths:
@@ -370,16 +432,28 @@ def carry(config, directory, state) -> None:
     short = project.short(config, state['name'])
     folder = record_dir(directory, record)
     verified(folder / 'uncommitted.patch', record['patch_sha256'])
-    if file_sha256(folder / 'source.bundle') != record['bundle_sha256']:
+    clone_mode = state['mode'] == 'clone'
+    if clone_mode:
+        source_ref = f'refs/sandboxes/{record["from"]}/{record["branch"]}'
+        if clone.branches(Path(state['repo']), record['from']).get(record['branch']) != record['head']:
+            again = 'hand over again' if record['direction'] == 'return' else f'destroy {short} and hand over again'
+            raise Refusal(f'{source_ref} moved since the handoff read (a review fetched it again?); {again}')
+    elif file_sha256(folder / 'source.bundle') != record['bundle_sha256']:
         raise Refusal(f'{folder / "source.bundle"} changed on disk; run localvm handoff again')
     tag = f'handoff/{record["from"]}'
     try:
         with staging(state) as remote:
-            for name in ('source.bundle', 'uncommitted.patch'):
+            names = ('uncommitted.patch',) if clone_mode else ('source.bundle', 'uncommitted.patch')
+            for name in names:
                 dev.sbx('cp', str(folder / name), f'{state["name"]}:{remote}/{name}', timeout=1800)
-            head = dev.guest(state, 'python3', remote + '/handoff.py', 'import', dev.SNAPSHOT_WORK,
-                             remote + '/source.bundle', remote + '/uncommitted.patch', state['base'], record['head'],
-                             record['branch'] or '', tag, record.get('saved_ref', ''), timeout=900)
+            if clone_mode:
+                command = ('import-clone', state['workdir'], dev.CLONE_SOURCE, source_ref,
+                           remote + '/uncommitted.patch', record['head'])
+            else:
+                command = ('import', dev.SNAPSHOT_WORK, remote + '/source.bundle', remote + '/uncommitted.patch',
+                           state['base'], record['head'])
+            head = dev.guest(state, 'python3', remote + '/handoff.py', *command, record['branch'] or '', tag,
+                             record.get('saved_ref', ''), timeout=900)
         if head.decode().strip() != record['head']:
             raise Refusal('the target VM reports another commit after the import')
     except Refusal:
@@ -401,6 +475,26 @@ def handed_to(root: Path, name: str) -> list[tuple[dict, dict]]:
     """The instances this one handed its work over to, with the matching records."""
     return [(target, r) for _, target in project.saved_states(root)
             for r in received_from(target) if r.get('from') == name]
+
+
+def clone_successor(root: Path, state: dict, work: dict[str, str], head: str, clean: bool) -> str:
+    """Clone mode: an instance that received exactly this work and reached ready (or was removed): the
+    VM is at the carried commit, no other branch has new commits, and its uncommitted changes are none
+    or the carried ones. The work is then reviewed there."""
+    repo = Path(state['repo'])
+    for target, record in handed_to(root, state['name']):
+        branch = record.get('branch')
+        if (target.get('phase') not in ('ready', 'removed') or head != record.get('head')
+                or clone.branches(repo, state['name']).get(branch) != head
+                or any(b != branch for b in work) or work.get(branch, head) != head):
+            continue
+        if clean:
+            return target['name']
+        with staging(state) as remote:
+            current = uncommitted_of(state, remote, head)
+        if hashlib.sha256(current).hexdigest() == record.get('patch_sha256'):
+            return target['name']
+    return ''
 
 
 def successor(root: Path, name: str, current: bytes) -> str:

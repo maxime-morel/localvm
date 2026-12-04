@@ -106,6 +106,8 @@ folder read-write. Each project picks one of two modes with the `mode` key.
   `credentials`, `.ssh/`, `.aws/`…). Move them away, or use snapshot mode. Dependency folders may
   trigger it (a `cacert.pem` inside `.venv/`): delete them before `create`, they are rebuilt anyway.
   The agent can also read `.git/config`, including any credential embedded in a remote URL.
+- Instances of one project are not isolated from one another's commits: through the mount, every
+  clone VM can read what localvm fetched from the others (`refs/sandboxes/<name>/*`).
 - Only commits come back. `review` says so when the VM has uncommitted changes.
 
 Both modes:
@@ -214,6 +216,7 @@ the project's only active instance:
                         [--text-terminal|--fullscreen]
   handoff [TARGET] [AGENT] --from SOURCE
                         [--note none|generate] [--send] [--model M] [--effort E] [--port PORT]
+                        [--committed-only]
   review [NAME]         [--no-pager] [--squash]
   apply [NAME]          [--allow-control-files] [--ref BRANCH] [--replace] [--squash]
   destroy [NAME]        [--confirm NAME]
@@ -342,6 +345,7 @@ configured serve command, then verify the result. An active job should defer res
 
 After a [handoff](#hand-over-to-another-agent), one more line names the instance the work came from
 (`git log handoff/<source>` shows it) and, when work came back, the ref that holds the previous state.
+In clone mode, it also says when carried uncommitted files need a commit to be reviewed.
 These instructions and helpers do not modify project `AGENTS.md`, tracked files or the review diff.
 They apply on the next session launch, including to an existing VM. The helper is removed when the
 session exits; background application containers keep running. Projects without an adapter receive
@@ -545,7 +549,8 @@ a VM `HEAD` that is a fetched branch tip, and no uncommitted changes. Failure to
 still refuses deletion. `--confirm` supplies the name confirmation; it does not bypass these checks.
 An instance whose work was [handed over](#hand-over-to-another-agent) needs no review of its own
 while its current work is exactly what was carried and the other instance reached `ready`: its
-review covers that work. When current reviewed changes were not applied, `destroy` says where the
+review covers that work. In clone mode, that means its `HEAD` is still the carried commit, no other
+branch has new commits, and its uncommitted changes are none or exactly the carried ones. When current reviewed changes were not applied, `destroy` says where the
 reviewed work stays: the patch in the state folder (snapshot), or `refs/sandboxes/<name>/*`, which survive
 `rm` (clone). sbx's own warning about clone commits on `rm` is not shown: localvm has checked them
 just before, and prints one line once the VM is removed.
@@ -578,10 +583,10 @@ localvm review t2                   # one review for the work of both agents
 | `localvm handoff t5 claude --from t1` | The same, with a chosen name. The source's own agent is allowed: a fresh session without its history. |
 | `localvm handoff t1 --from t2` | Bring t2's work back into t1, which keeps its agent and resumes its conversation. |
 
-**What is carried.** The new instance gets the source's import (the same archive, checked by its
-digest), the commits of the source's current branch as a Git bundle, and its uncommitted and untracked
-files as a patch. They go from VM to VM through private files on the host; your repository is not
-touched. In the target, the tag `handoff/<source>` marks the hand-over point, so its agent finds the
+**What is carried.** In snapshot mode, the new instance gets the source's import (the same archive,
+checked by its digest), the commits of the source's current branch as a Git bundle, and its
+uncommitted and untracked files as a patch. They go from VM to VM through private files on the host;
+your repository is not touched. Clone mode carries the branch through Git instead (see below). In the target, the tag `handoff/<source>` marks the hand-over point, so its agent finds the
 earlier work in `git log`. Not carried: other branches, the stash, ignored files (dependencies,
 builds, data) and data copied in with `copy`; `handoff` lists what it leaves behind. The source is only
 read: its agent session may stay open, and the source keeps running until you stop it. Work that its
@@ -604,14 +609,16 @@ these questions in advance. `~/.config/localvm/handoff-prompt.md`, when it exist
 default request.
 
 **Back to an existing instance.** `localvm handoff t1 --from t2` needs both instances to come from the
-same import, and t1's session to be closed. t1's current work, uncommitted changes included, is first
-saved in its VM as `refs/localvm/before-handoff-<n>`. If t1 changed after it handed its work over,
-`handoff` lists the changed files; nothing is merged. Then t1's agent resumes its last conversation,
+same import (snapshot mode; in clone mode, the same project), and t1's session to be closed. t1's
+current work, uncommitted changes included, is first saved in its VM as
+`refs/localvm/before-handoff-<n>`. If t1 changed after it handed its work over, `handoff` lists the
+changed files (clone mode: its new commits, by subject, and whether it has uncommitted changes);
+nothing is merged. Then t1's agent resumes its last conversation,
 and its context says where the previous state is.
 
-**Review, apply and destroy.** The target starts from the same import as the source, so its review
-covers the work of every agent since your original commit, with every control-file warning, and names
-the instance the work came from. Each commit keeps the instance that made it, through returns and
+**Review, apply and destroy.** The target starts from the same import as the source (clone mode: from
+the source's commits), so its review covers the work of every agent since your original commit, with
+every control-file warning, and names the instance the work came from. Each commit keeps the instance that made it, through returns and
 further handoffs: `handoff` records which instance made each commit it carries, and `apply` authors
 each commit with that instance's agent and names it in `Instance:`. The last commit, the uncommitted
 work, is the target's, with a `Co-authored-by` trailer for the agents whose uncommitted files were
@@ -620,8 +627,19 @@ carried into it. With `--squash`, the single commit lists the earlier instances
 may then be destroyed without its own review, as long as its work is still exactly what was carried.
 `status` and `list` show the link on both sides.
 
-**Clone mode** is not supported yet. `handoff` refuses and prints the manual path: `localvm review t1`,
-`localvm apply t1`, `git switch localvm/<namespace>-t1`, then `localvm agent t2 codex`.
+**Clone mode.** localvm fetches the source's branch through its `sandbox-<name>` remote, as `review`
+does, then the target fetches that branch from the read-only source mount
+(`refs/sandboxes/<source>/<branch>`) and checks that it is exactly the commit localvm read. No bundle
+and no host file carry the commits. The source must be on a branch: a detached `HEAD` is refused,
+since only branches reach the host.
+
+- A new target is a clone of your checked-out branch, as `agent` makes one, with the same checks: a
+  dirty working tree needs `--committed-only`. Inside the VM only, its branch then points at the
+  source's commits, so it does not have the commits you made after the source was created. Its review
+  starts where the agents' commits leave your history, so it shows their work and nothing of yours.
+- The uncommitted and untracked files travel as a patch and stay uncommitted in the target. Clone mode
+  reviews commits only, so they are not reviewed until an agent commits them: `handoff` says so, and
+  so does the target's agent context.
 
 ## Copy runtime data
 
@@ -689,7 +707,8 @@ Read Docker's own [isolation](https://docs.docker.com/ai/sandboxes/security/isol
 - **Allowed destinations can receive data.** The agent sends the code it reads to its model provider.
   Docker Hub, GitHub or PyPI access can also carry data out if the agent holds valid credentials there.
 - **Clone mode exposes the whole repository folder**, read-only: untracked and ignored files, files
-  added later, and `.git` itself. The secret-name check runs once, before `create`.
+  added later, and `.git` itself, with the commits fetched from the project's other instances. The
+  secret-name check runs once, before `create`.
 - **The work is untrusted.** A clean warning list proves nothing. Read every line before applying,
   and before running anything from it on the host.
 - **The VM is not a quality gate.** Tests passing inside the VM say nothing about tests the agent
@@ -735,8 +754,10 @@ guards, the installer, the help and completion, and the order of the Bash lifecy
 fake helper. They also cover the scoped network profiles, UDP opt-in, copy round trips through the
 staged guest script, archive traversal/link attacks, size limits and protection of tracked host files.
 For `handoff`, the guest script runs on real Git repositories (commits, uncommitted and untracked
-files, deletions, the saved previous state) and the host flow runs against local folders standing in
-for the VMs: the note, the review of both agents' work, the lineage in `apply`, and `destroy`.
+files, deletions, the saved previous state; in clone mode, clones sharing the objects of a repository
+that stands for the source mount) and the host flow runs against local folders standing in for the
+VMs, in both modes: the note, the review of both agents' work, the lineage in `apply`, the return
+direction and `destroy`.
 They need neither sbx, KVM, Docker nor the network. The shell scripts are checked with ShellCheck:
 
 ```bash

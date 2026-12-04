@@ -365,8 +365,11 @@ def review_clone(directory: Path, state: dict, extra=(), squash: bool = False) -
         return document
     series = {branch: clone_series(repo, state, branch, commit, squash) for branch, commit in sorted(work.items())}
     digest = save_series(directory, state, series)
+    # A handed-over instance reviews its predecessors' commits too; each commit names its instance.
+    lineage = ''.join(f'handed over from {r["from"]} ({r["from_agent"]}) at {r["head"]}\n'
+                      for r in state.get('handoffs', []) if r.get('carried'))
     parts = [f'localvm review {state["name"]} (clone)\n{pending}'
-             f'base: {state["branch"]} at {state["base"]}\n'
+             f'base: {state["branch"]} at {state["base"]}\n{lineage}'
              f'branches with new commits: {", ".join(work) or "none"}\n'.encode()]
     for branch, commit in sorted(work.items()):
         item = series[branch]
