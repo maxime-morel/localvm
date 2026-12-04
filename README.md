@@ -127,7 +127,7 @@ installing, `~/src/localvm/bin/localvm …` works the same.
 | `localvm list` · `status` | This project's instances, and where one stands |
 
 Without a name, a command acts on the project's only active instance; with several, name one, short
-(`t1`) or full (`localvm-demo-t1`). Every command ends with a `next:` line. All commands and options:
+(`t1`) or full (`localvm-demo-t1`). All commands and options:
 [docs/commands.md](docs/commands.md), or `localvm help COMMAND`.
 
 ## Your own project

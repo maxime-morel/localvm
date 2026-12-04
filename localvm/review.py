@@ -130,10 +130,12 @@ def render(document: bytes, color: bool) -> str:
 
 
 def show(document: bytes, pager: bool) -> None:
+    # Without its trailing empty lines: what follows starts with exactly one.
+    document = document.rstrip(b'\n')
     if pager and sys.stdout.isatty() and shutil.which('less', path=clean_env()['PATH']):
         # -X keeps the text on screen after less quits; -F prints a short review directly.
         # LESSSECURE disables shell escapes, editors and log files inside the pager.
-        subprocess.run(['less', '-R', '-X', '-F'], input=render(document, True).encode(),
+        subprocess.run(['less', '-R', '-X', '-F'], input=(render(document, True) + '\n').encode(),
                        env={**clean_env(), 'LESSSECURE': '1'}, check=False)
     else:
         sys.stdout.write(render(document, False) + '\n')

@@ -150,7 +150,8 @@ class BashLifecycleTests(unittest.TestCase):
         self.assertEqual(calls[-2], ['engine-check', 'quiet'])
         self.assertEqual(calls[-1], [*SESSION, *CODEX_TEXT_ARGS, '--', prompt])
         self.assertIn('Opening codex in test (demo-test).', result.stdout)
-        self.assertIn('next: localvm review test', result.stdout)
+        # On a terminal, the label is bold.
+        self.assertTrue(result.stdout.endswith('\n\n\x1b[1mnext:\x1b[0m localvm review test\n'), result.stdout)
         self.assert_stops_at_each_guard('agent', ['demo-test'], expected,
                                         ('resolve', 'create-guard', 'network', 'envelope', 'auth', 'engine-check'))
 
@@ -226,7 +227,8 @@ class BashLifecycleTests(unittest.TestCase):
         self.assertEqual(calls[2], ['handoff-read', 'demo-t1', 'codex', '', 'false', '', '', '', ''])
         self.assertEqual(calls[-1], [*SESSION, *CODEX_TEXT_ARGS])
         self.assertIn('Opening codex in t9 (demo-t9).', result.stdout)
-        self.assertIn('next: localvm review t9   (t1 keeps running; localvm stop t1 frees its memory)', result.stdout)
+        self.assertTrue(result.stdout.endswith('\n\n\x1b[1mnext:\x1b[0m\n  localvm review t9\n'
+                                               '  localvm stop t1    # optional: frees the memory of t1\n'))
         # The source is locked for the read only, then emptied and released before the VM is created.
         locks = self.source_locks()
         self.assertEqual(locks[0], ['handoff-read', 'handoff', False])
@@ -243,7 +245,7 @@ class BashLifecycleTests(unittest.TestCase):
         self.assertEqual([c[0] for c in calls], expected)
         self.assertEqual(calls[-1], SESSION)
         self.assertIn('Opening claude in t1, resuming its last conversation.', result.stdout)
-        self.assertIn('next: localvm review t1   (t2 keeps running; localvm stop t2 frees its memory)', result.stdout)
+        self.assertIn('  localvm review t1\n  localvm stop t2    # optional: frees the memory of t2\n', result.stdout)
 
     def test_handoff_options_reach_the_helper_literally(self):
         new = {'new': True, 'phase': 'prepared', 'vm_id': '', 'agent': 'claude'}
@@ -379,10 +381,10 @@ class BashLifecycleTests(unittest.TestCase):
 
     def test_lifecycle_commands_end_with_the_next_command_by_short_name(self):
         result, _ = self.execute('stop', 'test')
-        self.assertIn('next: localvm agent test', result.stdout)
+        self.assertEqual(result.stdout, '\nnext: localvm agent test    # resume\n  or: localvm review test\n')
         result, _ = self.execute('destroy', 'test', '--confirm', 'test')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('next: localvm agent codex', result.stdout)
+        self.assertIn('next: localvm agent codex    # a new instance', result.stdout)
         result, calls = self.execute('prepare', 'test', '--agent', 'claude')
         self.assertIn('next: localvm create test', result.stdout)
 
@@ -551,7 +553,7 @@ class BashLifecycleTests(unittest.TestCase):
         self.assertEqual([c[0] for c in calls], ['context', 'resolve', 'fields', 'envelope', 'shell'])
         # An open shell never blocks agent, review or any other command.
         self.assertFalse((self.root / 'private state/.demo-t1.lock').exists())
-        self.assertIn('next: localvm review t1', result.stdout)
+        self.assertIn('\x1b[1mnext:\x1b[0m localvm review t1', result.stdout)
         self.assert_stops_at_each_guard('shell', ['t1'], [c[0] for c in calls], ['resolve', 'envelope'])
 
     def test_copy_selects_the_endpoint_instance_then_checks_the_envelope(self):

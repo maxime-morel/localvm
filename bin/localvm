@@ -14,6 +14,21 @@ export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 
 fail() { printf 'refused: %s\n' "$*" >&2; exit 2; }
 
+# After an empty line, one command per line, copyable as is; an explanation is a # comment.
+# A step that starts with "or: " is an alternative to the one before it.
+next_steps() {
+    local label=next:
+    if [[ -t 1 ]]; then label=$'\e[1mnext:\e[0m'; fi
+    printf '\n'
+    if [[ $# -eq 1 || $2 == 'or: '* ]]; then
+        printf '%s %s\n' "$label" "$1"
+        shift
+    else
+        printf '%s\n' "$label"
+    fi
+    if [[ $# -gt 0 ]]; then printf '  %s\n' "$@"; fi
+}
+
 PROJECT_COMMANDS='init config doctor init-policy list completion help'
 INSTANCE_COMMANDS='agent handoff review apply destroy status shell stop prepare create engine build test serve health agent-smoke copy'
 # They write the state or change the VM's lifecycle: one at a time per instance. The others take no lock.
@@ -662,7 +677,7 @@ main() {
     fi
     if [[ $action == prepare || ( $action == agent && $new == new ) ]]; then
         helper prepare "$agent" "$commit" "$port" "${options[--committed-only]:-false}"
-        if [[ $action == prepare ]]; then printf 'next: localvm create %s\n' "$short"; exit 0; fi
+        if [[ $action == prepare ]]; then next_steps "localvm create $short"; exit 0; fi
     fi
     read_fields() {
         helper fields > "$context_file"
@@ -699,7 +714,8 @@ main() {
         read_fields
         [[ $phase == ready ]] || fail 'incomplete bootstrap; VM preserved'
         if [[ $action == create ]]; then
-            printf 'ready: %s\nnext: localvm agent %s\n' "$short" "$short"
+            printf 'ready: %s\n' "$short"
+            next_steps "localvm agent $short"
             exit 0
         fi
         helper auth
@@ -724,13 +740,13 @@ main() {
                 printf 'Opening %s in %s (%s).\n' "$agent" "$short" "$instance"
             fi
             helper interactive false '' '' "${agent_args[@]}"
-            printf 'next: localvm review %s   (%s keeps running; localvm stop %s frees its memory)\n' \
-                "$short" "$source_short" "$source_short"
+            next_steps "localvm review $short" \
+                "localvm stop $source_short    # optional: frees the memory of $source_short"
             exit 0
         fi
         printf 'Opening %s in %s (%s).\n' "$agent" "$short" "$instance"
         helper interactive "${options[--resume]:-false}" "$model" "$effort" "${agent_args[@]}"
-        printf 'next: localvm review %s\n' "$short"
+        next_steps "localvm review $short"
         exit 0
     fi
     case "$action" in
@@ -738,7 +754,7 @@ main() {
         stop)
             helper idle
             helper transport stop "$instance"
-            printf 'next: localvm agent %s to resume, or localvm review %s\n' "$short" "$short";;
+            next_steps "localvm agent $short    # resume" "or: localvm review $short";;
         review)
             helper quiet
             helper envelope
@@ -748,7 +764,7 @@ main() {
         shell)
             helper envelope
             helper shell
-            printf 'next: localvm review %s\n' "$short";;
+            next_steps "localvm review $short";;
         copy) helper envelope; helper copy "$copy_source" "$copy_target";;
         destroy)
             helper vm-exists > "$context_file"
@@ -764,7 +780,7 @@ main() {
                 helper transport rm --force "$instance"
             fi
             helper removed
-            printf 'next: localvm agent %s, for a new instance\n' "$agent";;
+            next_steps "localvm agent $agent    # a new instance";;
         agent-smoke) helper envelope; helper auth; helper engine-check quiet; helper smoke;;
         *)
             helper envelope

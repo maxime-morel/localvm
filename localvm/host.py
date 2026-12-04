@@ -473,20 +473,21 @@ def status_lines(config, state, info, targets=()) -> list[str]:
     else:
         review_line = 'not applied'
     if phase == 'removed':
-        hint = f'localvm agent {state["agent"]} (a new instance)'
+        steps = [f'localvm agent {state["agent"]}    # a new instance']
     elif vm_line.startswith('absent'):
-        hint = f'localvm destroy {short} (the VM is gone; this marks it removed)'
+        steps = [f'localvm destroy {short}    # the VM is gone; this marks it removed']
     elif phase == 'prepared':
-        hint = f'localvm agent {short}'
-    elif phase in ('creating', 'created'):
-        hint = (f'localvm create {short}' if phase == 'created'
-                else 'docs/troubleshooting.md "Recovering an interrupted creation"')
+        steps = [f'localvm agent {short}']
+    elif phase == 'created':
+        steps = [f'localvm create {short}']
+    elif phase == 'creating':
+        steps = ['# see "Recovering an interrupted creation" in docs/troubleshooting.md']
     elif review_line == 'not applied':
-        hint = f'localvm apply {short}'
+        steps = [f'localvm apply {short}']
     elif review_line.startswith('applied'):
-        hint = f'git merge {state["applied"]["branch"]}, then localvm destroy {short}'
+        steps = [f'git merge {state["applied"]["branch"]}', f'localvm destroy {short}']
     else:
-        hint = f'localvm agent {short} (agent session), then localvm review {short}'
+        steps = [f'localvm agent {short}', f'localvm review {short}']
     links = handoff_line(config, state, targets)
     return [f'{short} ({state["name"]}): {phase}',
             f'  mode     {start}',
@@ -497,7 +498,7 @@ def status_lines(config, state, info, targets=()) -> list[str]:
             f'  port     http://127.0.0.1:{state["port"]}/ -> guest {state["guest_port"]}',
             f'  VM       {vm_line}',
             f'  review   {review_line}',
-            f'next: {hint}']
+            *prompt.next_lines(*steps)]
 
 
 def status(config, directory, state, as_json):
@@ -665,8 +666,8 @@ def print_init(path):
           f'  ports.min/max   host loopback ports, {config["ports"]["min"]}–{config["ports"]["max"]}: '
           'a range no other project uses\n'
           '  network         exact host:port destinations your build and tests need (none yet)\n'
-          '  adapter         optional build, test, serve and health argv, run inside the VM\n'
-          'next: localvm doctor, then localvm agent codex (or claude)')
+          '  adapter         optional build, test, serve and health argv, run inside the VM')
+    print('\n'.join(prompt.next_lines('localvm doctor', 'localvm agent codex    # or claude')))
 
 
 PROJECT_OPERATIONS = {'context', 'config', 'init-guard', 'init-settings', 'transport-global', 'list', 'resolve',
@@ -720,13 +721,15 @@ def review_operation(config, directory, state, pager, squash):
     short = project.short(config, state['name'])
     if not review.has_work(state):
         if state['review'].get('uncommitted'):
-            print(f'next: localvm agent {short} to commit or discard pending changes, then localvm review {short}')
+            steps = [f'localvm agent {short}    # commit or discard the pending changes', f'localvm review {short}']
         else:
-            print(f'next: localvm destroy {short}')
-    elif prompt.interactive() and prompt.ask('apply now? [y/N] ').lower() in ('y', 'yes'):
+            steps = [f'localvm destroy {short}']
+    elif prompt.interactive() and prompt.ask('\napply now? [y/N] ').lower() in ('y', 'yes'):
         apply_operation(config, directory, state, False, '', False, False)
+        return
     else:
-        print(f'next: localvm apply {short}')
+        steps = [f'localvm apply {short}']
+    print('\n'.join(prompt.next_lines(*steps)))
 
 
 def apply_operation(config, directory, state, allow_controls, ref, replace, squash):
@@ -736,7 +739,8 @@ def apply_operation(config, directory, state, allow_controls, ref, replace, squa
     print(dev.terminal_text(review.apply(directory, state, allow_controls, ref, replace,
                                          review.extra_controls(config), squash)))
     dev.save(directory, state)
-    print(f'next: git merge {state["applied"]["branch"]}, then localvm destroy {project.short(config, state["name"])}')
+    print('\n'.join(prompt.next_lines(f'git merge {state["applied"]["branch"]}',
+                                      f'localvm destroy {project.short(config, state["name"])}')))
 
 
 def instance_operation(config, directory, state, operation, args):

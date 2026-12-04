@@ -277,7 +277,7 @@ class RenderingTests(unittest.TestCase):
     def test_without_a_terminal_the_review_is_printed_not_paged(self):
         output = io.StringIO()
         with patch('sys.stdout', output), patch.object(review.subprocess, 'run') as run:
-            review.show(b'+\x1b[2Jline', pager=True)
+            review.show(b'+\x1b[2Jline\n\n', pager=True)
         run.assert_not_called()
         self.assertEqual(output.getvalue(), '+\\u001b[2Jline\n')
 
@@ -492,7 +492,7 @@ class SnapshotApplyTests(unittest.TestCase):
         with patch('sys.stdout', io.StringIO()) as out:
             host.instance_operation({'namespace': 'demo'}, self.directory, self.state, 'apply',
                                     ['false', '', 'false', 'false'])
-        self.assertIn('next: git merge localvm/demo-a, then localvm destroy a', out.getvalue())
+        self.assertTrue(out.getvalue().endswith('\n\nnext:\n  git merge localvm/demo-a\n  localvm destroy a\n'))
         self.assertEqual(self.state['applied'], {'branch': 'localvm/demo-a', 'commit': self.state['review']['sha256']})
         self.assertEqual(json.loads((self.directory / 'state.json').read_text())['applied'], self.state['applied'])
 
@@ -510,9 +510,9 @@ class SnapshotApplyTests(unittest.TestCase):
                     patch.object(host.prompt, 'ask', return_value=answer) as ask, \
                     patch.object(review, 'show'), patch('sys.stdout', io.StringIO()) as out:
                 host.instance_operation(config, self.directory, self.state, 'review', ['true', 'false'])
-                ask.assert_called_once_with('apply now? [y/N] ')
+                ask.assert_called_once_with('\napply now? [y/N] ')
                 self.assertEqual(bool(git(self.repo, 'for-each-ref', 'refs/heads/localvm/demo-a')), applied)
-                self.assertIn('next: git merge' if applied else 'next: localvm apply a', out.getvalue())
+                self.assertIn('  git merge localvm/demo-a' if applied else 'next: localvm apply a', out.getvalue())
         # Nothing found: no question, and the next step is destroy.
         (work / 'app.py').write_text('print(1)\n')
         with patch.object(dev, 'series', return_value=series(work, git(work, 'rev-parse', 'HEAD').decode().strip())), \
@@ -858,7 +858,7 @@ class CloneTests(unittest.TestCase):
             review.review_clone(self.directory, self.state)
         with patch('sys.stdout', io.StringIO()) as out:
             host.apply_operation({'namespace': 'demo'}, self.directory, self.state, False, '', False, False)
-        self.assertIn('next: git merge localvm/demo-c, then localvm destroy c', out.getvalue())
+        self.assertIn('next:\n  git merge localvm/demo-c\n  localvm destroy c\n', out.getvalue())
         self.assertEqual(self.state['applied'], {'branch': 'localvm/demo-c', 'commit': tip})
         first = self.state['review']['sha256']
         review.review_clone(self.directory, self.state)  # The warning is gone, so the document differs.
@@ -902,7 +902,8 @@ class CloneTests(unittest.TestCase):
                 patch('sys.stdout', io.StringIO()) as out:
             host.review_operation({'namespace': 'demo'}, self.directory, self.state, False, False)
         self.assertIn('WARNING: the VM has uncommitted changes', out.getvalue())
-        self.assertIn('next: localvm agent c to commit or discard pending changes', out.getvalue())
+        self.assertTrue(out.getvalue().endswith('next:\n  localvm agent c    # commit or discard the pending changes\n'
+                                                '  localvm review c\n'))
         self.assertNotIn('next: localvm destroy', out.getvalue())
 
     def test_destroy_needs_every_commit_reviewed_fetched_and_a_clean_vm(self):

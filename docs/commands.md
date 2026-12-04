@@ -59,9 +59,10 @@ the names of the project's active instances (also after `--from`) and the values
 
 Without NAME, a command acts on the project's only active instance (not destroyed). With several,
 name one: short (`t1`) or full (`localvm-demo-t1`). Names are never reused, so the next
-`localvm agent claude` after a destroy prepares `t2`. Every lifecycle command ends with a `next:`
-line. `localvm list` shows this project's instances with their phase, agent, mode, port and VM
-state.
+`localvm agent claude` after a destroy prepares `t2`. Every lifecycle command ends with `next:` and
+what to run, one command per line, ready to copy; `or:` gives an alternative, and `#` an
+explanation. `localvm list` shows this project's instances with their phase, agent, mode, port and
+VM state.
 
 ## The instance lock
 
