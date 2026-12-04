@@ -294,7 +294,6 @@ def handoff_read(config, root, instance, source_name, agent, port, choice, send,
     source_dir, source = project.read_state(config, source_name)
     if source['phase'] != 'ready':
         raise Refusal(f'{project.short(config, source_name)} is {source["phase"]}, not ready')
-    blocked = handoff.note_blocked(config, source_dir, source, choice)
     new = not (directory / 'state.json').exists()
     if new:
         if agent not in config['agents']:
@@ -330,7 +329,7 @@ def handoff_read(config, root, instance, source_name, agent, port, choice, send,
         dev.envelope(directory, state)
     try:
         record = handoff.read(config, directory, state, source_dir, source, new)
-        handoff.note(config, directory, state, source, record, choice, send, model, effort, blocked)
+        handoff.note(config, directory, state, source, record, choice, send, model, effort)
     except BaseException:
         if new:
             shutil.rmtree(directory)  # Only this new private folder: its VM does not exist yet.
@@ -426,14 +425,14 @@ def delete_guard(config, directory, state, confirmation):
     confirm_delete(state['name'], short, confirmation)
 
 
-def handoff_line(config, state, handed) -> str:
+def handoff_line(config, state, targets) -> str:
     """Where this instance's work came from, and where it went."""
     links = [f'from {project.short(config, r["from"])} ({r["from_agent"]})' for r in handoff.received_from(state)[-1:]]
-    links += [f'handed over to {project.short(config, target["name"])} ({target["agent"]})' for target, _ in handed]
+    links += [f'handed over to {project.short(config, t["name"])} ({t["agent"]})' for t in targets]
     return '; '.join(links)
 
 
-def status_lines(config, state, info, handed=()) -> list[str]:
+def status_lines(config, state, info, targets=()) -> list[str]:
     short = project.short(config, state['name'])
     phase = state['phase']
     start = (f'{state["mode"]}, imported commit {state["source_commit"][:12]}' if state['mode'] == 'snapshot'
@@ -466,7 +465,7 @@ def status_lines(config, state, info, handed=()) -> list[str]:
         hint = f'git merge {state["applied"]["branch"]}, then localvm destroy {short}'
     else:
         hint = f'localvm agent {short} (agent session), then localvm review {short}'
-    links = handoff_line(config, state, handed)
+    links = handoff_line(config, state, targets)
     return [f'{short} ({state["name"]}): {phase}',
             f'  mode     {start}',
             f'  agent    {state["agent"]}',
@@ -489,18 +488,20 @@ def status(config, directory, state, as_json):
             info = {'state': 'absent or foreign; see localvm list'}
     else:
         info = {'state': 'ownership not recorded' if state['phase'] == 'creating' else 'not created'}
-    handed = handoff.handed_to(directory.parent, state['name'])
+    # One entry per instance, even when the work went to it more than once.
+    targets = handoff.unique([{'name': t['name'], 'agent': t['agent']}
+                              for t, _ in handoff.handed_to(directory.parent, state['name'])])
     if as_json:
         print(json.dumps({'name': state['name'], 'mode': state['mode'], 'agent': state['agent'],
                           'lineage': state.get('lineage', []),
-                          'handed_over_to': [target['name'] for target, _ in handed],
+                          'handed_over_to': [t['name'] for t in targets],
                           'network_mode': state.get('network_mode', 'restricted'),
                           'network_udp': state.get('network_udp', False),
                           'phase': state['phase'], 'port': state['port'], 'source_commit': state['source_commit'],
                           'project_binding': state['project_binding'], 'id': state.get('id'),
                           'state': info.get('state'), 'sessions': info.get('sessions')}, indent=2))
         return
-    print('\n'.join(status_lines(config, state, info, handed)))
+    print('\n'.join(status_lines(config, state, info, targets)))
 
 
 def list_instances(config, root):

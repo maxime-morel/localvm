@@ -30,6 +30,9 @@ NOTE_TIMEOUT = 300
 COMMIT = re.compile(r'[0-9a-f]{40,64}')
 # A conservative subset of Git's branch names; the guest repeats the check through Git itself.
 BRANCH = re.compile(r'(?!.*\.\.)(?!.*//)(?!.*@\{)[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}(?<![./])(?<!\.lock)')
+# Codex forks a conversation only by id: the most recently written one in the VM, from its file name.
+LAST_CODEX = 'ls -t -- "${CODEX_HOME:-$HOME/.codex}"/sessions/*/*/*/rollout-*.jsonl 2>/dev/null | head -n 1'
+CODEX_SESSION = re.compile(r'rollout-.*-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl')
 EFFORTS = {'claude': 'low, medium, high, xhigh, max', 'codex': 'minimal, low, medium, high, xhigh'}
 PROMPT = """Write a handoff note for another coding agent. It will continue this task in a fresh session,
 with a copy of this workspace (the same commits and uncommitted changes) but none of this
@@ -218,14 +221,19 @@ def prompt_text() -> str:
 def generate(source) -> str:
     """The note from the source's own agent, or '' on any failure: its output is never shown then."""
     request = prompt_text()
-    if source['agent'] == 'claude':
-        # --fork-session: the summary goes to a copy of the conversation, never into the open one.
-        command = ['claude', '--dangerously-skip-permissions', '--continue', '--fork-session', '--print',
-                   '--max-turns', '1', request]
-    else:
-        command = ['codex', 'exec', 'resume', '--last', '--dangerously-bypass-approvals-and-sandbox',
-                   '--ephemeral', request]
+    # Both agents answer in a copy of the conversation: the request and the note never enter the
+    # source's own conversation, which may still be open.
     try:
+        if source['agent'] == 'claude':
+            command = ['claude', '--dangerously-skip-permissions', '--continue', '--fork-session', '--print',
+                       '--max-turns', '1', request]
+        else:
+            newest = dev.guest(source, 'sh', '-c', LAST_CODEX).decode('utf-8', 'replace').strip()
+            session = CODEX_SESSION.fullmatch(newest.rsplit('/', 1)[-1])
+            if not session:
+                return ''
+            command = ['codex', 'exec', 'fork', '--ephemeral', '--dangerously-bypass-approvals-and-sandbox',
+                       session[1], request]
         raw = dev.guest(source, *command, workdir=source['workdir'], timeout=NOTE_TIMEOUT,
                         output_limit=NOTE_CAPTURE)
     except (Refusal, OSError, KeyboardInterrupt):
@@ -281,30 +289,17 @@ def word(question: str, pattern: re.Pattern) -> str:
         print('one word, as the agent names it; Enter for its default')
 
 
-def note_blocked(config, source_dir, source, choice) -> str:
-    """Why the source cannot write the note now, or ''. --note generate is refused up front then."""
-    # Codex cannot fork a conversation: its open session would see the note request.
-    if choice == 'none' or source['agent'] != 'codex' or not dev.owned(source_dir, source).get('sessions'):
-        return ''
-    reason = (f'codex in {project.short(config, source["name"])} has an open session; quit it to let it write '
-              'the note, or choose none')
-    if choice == 'generate':
-        raise Refusal(reason)
-    return reason
-
-
-def note(config, directory, state, source, record, choice, send, model, effort, blocked) -> None:
+def note(config, directory, state, source, record, choice, send, model, effort) -> None:
     """The note flow: choose, generate, read or edit, then decide what the first session receives."""
     short, source_short = project.short(config, state['name']), project.short(config, source['name'])
     while not choice:
         print('\nHandoff note for the new agent:\n'
               '  1) none: start without a note; you give your own instructions (default)\n'
-              f'  2) generate: {source["agent"]} in {source_short} summarizes its own session (needs quota left)'
-              + (f'\n     unavailable now: {blocked}' if blocked else ''))
+              f'  2) generate: {source["agent"]} in {source_short} summarizes its own session (needs quota left)')
         answer = prompt.ask('Choice [1]: ')
         if answer in ('', '1', 'none'):
             choice = 'none'
-        elif answer in ('2', 'generate') and not blocked:
+        elif answer in ('2', 'generate'):
             choice = 'generate'
     text = ''
     if choice == 'generate':

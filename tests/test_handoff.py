@@ -138,6 +138,8 @@ class FakeVMs:
         self.sessions: dict[str, int] = {}
         self.note = NOTE
         self.note_error = False
+        self.codex_newest = (b'/home/agent/.codex/sessions/2026/12/04/'
+                             b'rollout-2026-12-04T07-27-57-01a23ff3-e225-7402-92eb-9e39e5d6f5dd.jsonl\n')
         self.calls: list[tuple] = []
 
     def work(self, name):
@@ -162,6 +164,8 @@ class FakeVMs:
         if command[0] == 'rm':
             shutil.rmtree(self.local(name, command[-1]))
             return b''
+        if command[0] == 'sh':
+            return self.codex_newest
         if command[0] in ('claude', 'codex'):
             if self.note_error:
                 raise dev.CommandFailed(f'{command[0]} exec failed (exit 1); output withheld')
@@ -426,27 +430,26 @@ class HandoffFlowTests(unittest.TestCase):
                 self.assertFalse((self.root / f'fixture-{name}/handoffs/1/handoff.md').exists())
                 self.assertIsNone(self.state(name)['session_once']['note'])
 
-    def test_codex_with_an_open_session_cannot_write_the_note(self):
+    def test_codex_writes_the_note_in_a_fork_of_its_newest_conversation_even_when_open(self):
         self.ready('t1', 'codex')
         self.vms.sessions['fixture-t1'] = 1
-        with self.assertRaisesRegex(Refusal, 'codex in t1 has an open session; quit it to let it write the note'):
-            host.handoff_read(self.config, self.root, 'fixture-t2', 'fixture-t1', 'claude', '', 'generate', '', '', '')
-        self.assertFalse((self.root / 'fixture-t2').exists())
-        self.answers = ['2', '1']
-        out = self.hand_over('t2', 't1', agent='claude', note='')
-        self.assertIn('unavailable now: codex in t1 has an open session', out)
-        self.assertIn("t1's session is open: its work is carried over as it is now.", out)
-        self.assertEqual(self.questions, ['Choice [1]: ', 'Choice [1]: '])
-        self.assertFalse(any(c[1][:1] == ('codex',) for c in self.vms.calls))
-
-    def test_codex_writes_the_note_with_exec_resume(self):
-        self.ready('t1', 'codex')
         self.answers = ['c', 'n']
-        self.hand_over('t2', 't1', agent='claude', note='generate')
+        out = self.hand_over('t2', 't1', agent='claude', note='generate')
+        self.assertIn("t1's session is open: its work is carried over as it is now.", out)
+        self.assertIn('Note: ', out)
         generation = next(c for c in self.vms.calls if c[1][:1] == ('codex',))
-        self.assertEqual(generation[1][:6], ('codex', 'exec', 'resume', '--last',
-                                             '--dangerously-bypass-approvals-and-sandbox', '--ephemeral'))
+        self.assertEqual(generation[1][:6], ('codex', 'exec', 'fork', '--ephemeral',
+                                             '--dangerously-bypass-approvals-and-sandbox',
+                                             '01a23ff3-e225-7402-92eb-9e39e5d6f5dd'))
         self.assertIn('Wait for the operator', generation[1][-1])
+        # Without a recognizable conversation file, there is no note and Codex is not asked.
+        for newest in (b'', b'/home/agent/.codex/sessions/2026/12/04/rollout-x.jsonl\n'):
+            with self.subTest(newest=newest):
+                self.vms.calls.clear()
+                self.vms.codex_newest = newest
+                out = self.hand_over('t3' if newest else 't4', 't1', agent='claude', note='generate')
+                self.assertIn('t1 could not write the note (quota, sign-in or error); continuing without a note.', out)
+                self.assertFalse(any(c[1][:1] == ('codex',) for c in self.vms.calls))
 
     def test_the_operator_prompt_file_replaces_the_default_request(self):
         self.ready('t1')
@@ -488,6 +491,11 @@ class HandoffFlowTests(unittest.TestCase):
         self.assertIn('  handoff  handed over to t2 (codex)', out)
         _, out = self.quietly(host.status, self.config, self.root / 'fixture-t2', self.state('t2'), False)
         self.assertIn('  handoff  from t1 (claude)', out)
+        # The work came back twice: the target is still listed once.
+        self.hand_over('t1', 't2', agent='')
+        self.hand_over('t1', 't2', agent='')
+        _, out = self.quietly(host.status, self.config, self.root / 'fixture-t2', self.state('t2'), False)
+        self.assertIn('  handoff  from t1 (claude); handed over to t1 (claude)\n', out)
         _, out = self.quietly(host.status, self.config, self.root / 'fixture-t1', self.state('t1'), True)
         self.assertEqual(json.loads(out)['handed_over_to'], ['fixture-t2'])
         listing = {'fixture-t1': {'id': 'id-fixture-t1', 'status': 'running'},

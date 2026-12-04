@@ -560,9 +560,9 @@ agent is still writing is carried as it is at that moment.
 - `none` (default): no note; you give your own instructions in the new session.
 - `generate`: the source's agent summarizes its own session (goal, state, changes, next steps, last
   tests, pitfalls). It needs quota left, so hand over before the quota runs out. On any failure (quota,
-  sign-in, timeout), `handoff` continues without a note, and the agent's output is not shown. Claude
-  writes it from a copy of its conversation. Codex cannot copy a conversation: quit its session in the
-  source first.
+  sign-in, timeout), `handoff` continues without a note, and the agent's output is not shown. The
+  agent writes it in a copy of its last conversation (for Codex, the most recently written one), so
+  its own conversation, even open, never sees the request.
 
 The note is saved in the target's state folder, never in the workspace, so it never appears in a
 review. You can read it, edit it (with `LOCALVM_EDITOR`, `VISUAL` or `EDITOR`; vi-family editors run
