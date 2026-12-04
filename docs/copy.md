@@ -4,8 +4,7 @@ Back to the [README](../README.md#commands).
 
 Snapshot imports only committed code. Ignored results, databases and other runtime files are
 absent until explicitly copied. `copy SOURCE DEST` transfers one regular file or directory
-recursively between the host and one VM, under the instance lock; it does not mount anything. Create
-the VM first, then exit any agent or shell session before copying:
+recursively between the host and one VM; it does not mount anything. Create the VM first:
 
 ```bash
 localvm prepare --agent codex
@@ -59,10 +58,10 @@ with a hard size limit, validated before installation, and installed without rep
 path. Files become ordinary non-executable data (0644; directories 0755); ownership, timestamps,
 ACLs and executable bits are not preserved.
 
-The instance lock serializes localvm commands, not the application running in the background. Copy
-finished results, and stop writers or use an application-native database backup when consistency
-matters. A failed transfer may leave newly created parent directories, but installs no partial
-destination tree.
+`copy` takes no lock and pauses neither the agent nor the application running in the background.
+Copy finished results, and stop writers or use an application-native database backup when
+consistency matters. A failed transfer may leave newly created parent directories, but installs no
+partial destination tree.
 
 For a complete walk-through with a Compose web application and its runtime data, see
 [examples/compose-web-app.md](../examples/compose-web-app.md).

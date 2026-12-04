@@ -63,12 +63,18 @@ name one: short (`t1`) or full (`localvm-demo-t1`). Names are never reused, so t
 line. `localvm list` shows this project's instances with their phase, agent, mode, port and VM
 state.
 
-## One command at a time
+## The instance lock
 
-One command at a time per instance: `agent` and `shell` hold the instance lock for the whole
-session. Another command on that instance is refused with the one that holds it, as in
-`t1 is in use by localvm agent (the agent session); quit it first`, or
+`agent`, `handoff`, `review`, `apply`, `destroy`, `stop`, `prepare` and `create` write the instance's
+state or change its VM's lifecycle, so they take the instance lock: one of them at a time per
+instance, and `agent` holds it for the whole session. Another one is refused with the command that
+holds the lock, as in `t1 is in use by localvm agent (the agent session); quit it first`, or
 `t1 is in use by localvm review; wait for it to finish, then retry`.
+
+The other commands (`status`, `shell`, `copy`, `engine`, `build`, `test`, `serve`, `health`,
+`agent-smoke`) take no lock: they also run during an agent session. `stop` and `destroy` still
+refuse while sbx reports a session in the VM: the agent, a `shell`, or a command such as `serve`
+that has not returned.
 
 ## Questions
 
@@ -151,9 +157,8 @@ Without an adapter they are refused.
 
 `serve` launches your application in an existing VM, then prints its published URL
 (`http://127.0.0.1:<port>/`) on success. Whether it rebuilds the application or leaves it running in
-the background depends on your adapter. Exit the agent before running `serve`; the VM and your work
-are preserved. If the application runs in the background, you can open the agent again with `agent`
-and keep using the application in your browser.
+the background depends on your adapter. It also runs while the agent session is open, from another
+terminal.
 
 ## prepare and create
 
@@ -172,7 +177,7 @@ agent session.
 - `handoff`: continues an instance's work in another instance, usually with the other agent. See
   [Hand over to another agent](handoff.md).
 - `review`, `apply`, `destroy`: see [Review, apply and destroy](review-and-apply.md).
-- `copy SOURCE DEST`: transfers data between the host and one VM, under its lock. See
+- `copy SOURCE DEST`: transfers data between the host and one VM. See
   [Copy runtime data](copy.md).
 - `doctor` checks Linux, KVM, free disk, the environment, the sbx version and sign-in, the sbx host
   settings, the global deny-all policy, the provider sign-ins and the configuration. It is
@@ -183,9 +188,9 @@ agent session.
   while any sandbox exists.
 - `status` says where an instance stands, for people; `status --json` gives the same facts to
   scripts.
-- `shell` opens `bash` in the VM, in the agent's working directory, as the agent's user, under the
-  instance lock: to inspect the work, or to discard uncommitted changes that block `destroy` in
-  clone mode. It needs a terminal, like `agent`. A failed last command in that shell is not an error
-  of `shell`.
+- `shell` opens `bash` in the VM, in the agent's working directory, as the agent's user: to inspect
+  the work, or to discard uncommitted changes that block `destroy` in clone mode. It needs a
+  terminal, like `agent`, and can stay open beside the agent session. A failed last command in that
+  shell is not an error of `shell`.
 - `stop` stops the VM; its work stays in it.
 - `agent-smoke` asks the agent for a fixed marker, without a terminal.
