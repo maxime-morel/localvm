@@ -144,8 +144,8 @@ change it. Then edit what your project needs:
 - `ports.guest`: the port your service listens on in the VM.
 - `mode`: `snapshot` or `clone`.
 
-Editing the configuration makes its existing instances refuse to run: finish their review before
-you edit it. Every key: [docs/configuration.md](docs/configuration.md). A worked example with a
+Edit it with `localvm config edit`; existing instances keep the settings they were created with.
+Every key: [docs/configuration.md](docs/configuration.md). A worked example with a
 Compose web application and its runtime data: [examples/compose-web-app.md](examples/compose-web-app.md).
 
 ## Documentation

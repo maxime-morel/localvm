@@ -8,7 +8,6 @@ or commit can never change what the next run is allowed to do.
 from __future__ import annotations
 
 from collections.abc import Iterator
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -202,9 +201,6 @@ def load(config: Path) -> dict:
             raise Refusal('review.squash must be a boolean')
     if 'adapter' in data:
         adapter_commands(data['adapter'])
-    # The binding covers the repository, the mode and every authority-relevant key, review and
-    # adapter included. An absent optional key is hashed as absent, not as its default.
-    data['binding'] = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
     data['config'] = str(config)
     data['state_root'] = str(state_home() / data['namespace'])
     if Path(data['state_root']).is_relative_to(data['repo']):
@@ -302,7 +298,7 @@ def short(config, full: str) -> str:
 
 
 def saved_states(root: Path) -> Iterator[tuple[Path, dict]]:
-    """Every instance state in a namespace, including those of an older configuration."""
+    """Every instance state in a namespace, removed ones included."""
     for state_file in sorted(root.glob('*/state.json')):
         no_links(state_file)
         try:
@@ -321,17 +317,6 @@ def read_state(config, instance):
     state = json.loads((directory / 'state.json').read_text())
     if state.get('name') != instance:
         raise Refusal('state/name mismatch')
-    if state.get('project_binding') != config['binding']:
-        raise Refusal('state belongs to another configuration (it changed since prepare); restore the '
-                      'previous configuration to review or destroy this instance, or prepare a new one')
-    if state.get('agent') not in config['agents']:
-        raise Refusal('state agent not in project profiles')
-    if state.get('guest_port') != config['ports']['guest']:
-        raise Refusal('state guest port differs from project')
-    if any(state.get(key, default) != config.get(key, default)
-           for key, default in (('network_mode', 'restricted'), ('network_udp', False))):
-        raise Refusal('state network profile differs from project')
-    check_port(config, state.get('port'))
     return directory, state
 
 

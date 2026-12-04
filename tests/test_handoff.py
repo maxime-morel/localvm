@@ -864,8 +864,8 @@ class ResolveTests(unittest.TestCase):
 
     def save(self, name, phase='ready', agent='claude', **extra):
         (self.root / name).mkdir()
-        dev.save(self.root / name, {'name': name, 'phase': phase, 'agent': agent, 'port': 22010, 'guest_port': 9010,
-                                    'project_binding': self.config['binding'], **extra})
+        dev.save(self.root / name, {'name': name, 'phase': phase, 'mode': self.config['mode'], 'agent': agent,
+                                    'port': 22010, 'guest_port': 9010, **extra})
 
     def test_a_new_target_takes_the_next_name_never_a_used_one(self):
         self.save('fixture-t1')
@@ -908,6 +908,18 @@ class ResolveTests(unittest.TestCase):
                          ('fixture-t3', 't3', 'new'))
         with self.assertRaisesRegex(Refusal, '--committed-only is only for a new target; t2 keeps its clone'):
             host.resolve_handoff(self.config, self.root, 't2', '', 't1', False, True)
+
+    def test_a_handoff_stays_within_one_mode_after_the_configuration_changed_it(self):
+        self.save('fixture-t1')
+        self.save('fixture-t2', agent='codex', mode='clone')
+        with self.assertRaisesRegex(Refusal, '^t1 is in snapshot mode and t2 in clone mode; a handoff stays within '
+                                             'one mode$'):
+            host.resolve_handoff(self.config, self.root, 't2', '', 't1', False)
+        self.config = project.load(self.space.write_config({**self.data, 'mode': 'clone'}))
+        with self.assertRaisesRegex(Refusal, '^t1 is in snapshot mode and new instances in clone mode'):
+            host.resolve_handoff(self.config, self.root, '', 'codex', 't1', False)
+        self.assertEqual(host.resolve_handoff(self.config, self.root, '', 'claude', 't2', False)[:3],
+                         ('fixture-t3', 't3', 'new'))
 
 
 class ApplyLineageTests(unittest.TestCase):
@@ -972,9 +984,10 @@ class EditorTests(unittest.TestCase):
             self.assertEqual(note.read_text(), 'note\nedited\n')
             output = io.StringIO()
             with patch.dict(os.environ, environment), contextlib.redirect_stdout(output), \
-                    patch.object(handoff.prompt, 'ask', return_value=''):
+                    patch.object(handoff.prompt, 'ask', return_value='') as ask:
                 handoff.edit(note)
-            self.assertIn(f'Edit {note} in another terminal, then press c.', output.getvalue())
+            # It waits: config edit validates the file as soon as edit returns.
+            ask.assert_called_with(f'Edit {note} in another terminal, then press Enter: ')
 
 
 if __name__ == '__main__':

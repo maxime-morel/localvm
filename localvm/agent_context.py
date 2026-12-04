@@ -98,15 +98,15 @@ def launch(agent, context, extra, *, resume=False, model='', effort='', message=
 
 
 @contextlib.contextmanager
-def session(directory, state):
+def session(directory, state, adapter):
     remote = ''
     try:
         runner = ''
-        if state.get('adapter'):
+        if adapter:
             with tempfile.TemporaryDirectory(prefix='agent-', dir=directory) as raw:
                 data = Path(raw) / 'session.json'
                 data.write_text(json.dumps({'workdir': state['workdir'], 'host_engine': state.get('host_engine', ''),
-                                            'adapter': state['adapter']}))
+                                            'adapter': adapter}))
                 # sbx cp retains numeric ownership; the VM's agent UID can differ from the host UID.
                 # The containing host directory stays private, and the guest directory is private too.
                 data.chmod(0o644)

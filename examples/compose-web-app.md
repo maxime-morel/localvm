@@ -126,42 +126,23 @@ Some applications discover their destinations while running (a crawler, a link c
 calls URLs its users type). The [network profiles](../docs/network.md) describe the open
 profile and its trade-off: every destination, for the application and for the agent.
 
-The profile is part of the configuration's binding, so changing it makes existing instances refuse
-to run. When `localvm list` shows no instance, or only removed ones, edit the configuration itself:
+The profile is fixed when an instance is created: a change applies to new instances only, and `t1`
+keeps its restricted profile. Run `localvm config edit` and set:
 
 ```json
 "network_mode": "open",
 "network_udp": false
 ```
 
-then prepare a new instance as above.
-
-To keep an existing instance alongside an open one, write a second configuration with another
-namespace, **outside** `~/.config/localvm/projects/`, so that plain `localvm` commands still select
-the first one:
+then start a second instance beside `t1`:
 
 ```bash
-mkdir -p ~/.config/localvm/profiles
-python3 - <<'PY'
-import json
-from pathlib import Path
-base = Path.home() / '.config/localvm'
-config = json.loads((base / 'projects/demo.json').read_text())
-config.update(namespace='demo-open', network_mode='open', network_udp=False)
-with (base / 'profiles/demo-open.json').open('x') as output:
-    json.dump(config, output, indent=2)
-    output.write('\n')
-PY
-
-cd ~/projects/compose-web-app
-open=~/.config/localvm/profiles/demo-open.json
-localvm --config "$open" prepare --agent codex
-localvm --config "$open" create
-localvm --config "$open" copy ./data/runs/run-a vm:data/runs/
-localvm --config "$open" serve
-localvm --config "$open" agent
+localvm prepare t2 --agent codex
+localvm create t2
+localvm copy ./data/runs/run-a t2:data/runs/
+localvm serve t2
+localvm agent t2
 ```
 
-Use `--config` for every operation on that instance, `review`, `copy` and `destroy` included.
-`serve` prints its URL: ports held by other live instances are skipped, so with `demo-t1` on 18400
-the new instance normally gets 18401.
+`serve` prints its URL: ports held by other live instances are skipped, so with `t1` on 18400, `t2`
+normally gets 18401. Set `network_mode` back to `"restricted"` before you create the next instances.

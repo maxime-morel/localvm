@@ -403,12 +403,12 @@ def guest(state, *command, capture=True, timeout=120, workdir=None, output_limit
                timeout=timeout, output_limit=output_limit)
 
 
-def development(state, action, capture=False):
+def development(state, adapter, action, capture=False):
     """Run an adapter action in the VM after its engine check; 'engine' returns the check's JSON."""
     sbx('cp', str(GUEST / 'guest_common.py'), state['name'] + ':/tmp/sandbox_guest_common.py')
     sbx('cp', str(GUEST / 'commands.py'), state['name'] + ':/tmp/sandbox-commands.py')
     return guest(state, 'python3', '/tmp/sandbox-commands.py', action, state['workdir'], state.get('host_engine', ''),
-                 json.dumps(state.get('adapter')), capture=capture, timeout=1900)
+                 json.dumps(adapter), capture=capture, timeout=1900)
 
 
 def policy_check(state):

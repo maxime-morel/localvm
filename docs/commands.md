@@ -8,7 +8,7 @@ one command with its options and an example.
 ```
 Project commands:
   init [--namespace NS] [--mode snapshot|clone]  write a minimal configuration
-  config                                         validate it; show path, mode and binding
+  config [edit|--path]                           validate and show it; edit it; print its path
   doctor                                         check everything the first run needs
   init-policy                                    once, on an sbx install with no VM
   list [--names]                                 this project's instances
@@ -175,6 +175,12 @@ agent session.
 
 ## Other commands
 
+- `config` validates the configuration and shows it. `config edit` opens a copy in your editor
+  (`LOCALVM_EDITOR`, `VISUAL` or `EDITOR`), and replaces the file only if the copy is valid; an
+  invalid copy is kept, and its path printed, for the next `config edit`. It refuses a change of
+  `namespace` or `repo` while instances exist. It needs a terminal, and starts no VM.
+  `config --path` prints only the file's path, for scripts. What a change does to existing
+  instances: [Changing the configuration](configuration.md#changing-the-configuration).
 - `handoff`: continues an instance's work in another instance, usually with the other agent. See
   [Hand over to another agent](handoff.md).
 - `review`, `apply`, `destroy`: see [Review, apply and destroy](review-and-apply.md).

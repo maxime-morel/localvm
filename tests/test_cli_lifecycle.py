@@ -40,7 +40,7 @@ if state.get('source'):
 if op == state.get('fail'):
  sys.exit(19)
 if op == 'context':
- values=[root/'fixture.json',root/'private state',2,'2g',9010,state['mode'],'/repo with spaces']
+ values=[root/'fixture.json',root/'private state']
 elif op == 'resolve':
  name=args[1] or 't9'
  full=name if name.startswith('demo-') else 'demo-'+name
@@ -56,7 +56,9 @@ elif op == 'copy-name':
 elif op == 'vm-exists':
  values=['no' if state.get('novm') else 'yes']
 elif op == 'fields':
- values=[state['agent'],state['phase'],18400,state['id'],'docker.io/sbx/'+state['agent']+':latest']
+ values=[state['agent'],state['phase'],18400,state['id']]
+elif op == 'create-args':
+ values=['create','--name',instance,'--publish','127.0.0.1:18400:9010','/repo with spaces']
 else:
  values=[]
  if op=='record-created': state.update(phase='created',id='owned-id')
@@ -118,27 +120,19 @@ class BashLifecycleTests(unittest.TestCase):
                 self.assertEqual([c[0] for c in calls], expected[:expected.index(guard) + 1])
 
     def test_create_and_bootstrap_order_and_guard_failures(self):
-        expected = ['context', 'resolve', 'fields', 'create-guard', 'transport', 'record-created', 'network',
-                    'envelope', 'fields', 'seed', 'engine-check', 'ready', 'fields']
+        expected = ['context', 'resolve', 'fields', 'create-guard', 'create-args', 'transport', 'record-created',
+                    'network', 'envelope', 'fields', 'seed', 'engine-check', 'ready', 'fields']
         result, calls = self.execute('create', 'demo-test', phase='prepared', vm_id='')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([c[0] for c in calls], expected)
         self.assertEqual(calls[1], ['resolve', 'create', 'demo-test', '', 'false'])
-        self.assertEqual(calls[4], ['transport', 'create', '--name', 'demo-test', '--skills=off',
-                                    '--static-mcp=none', '--cpus', '2', '--memory', '2g',
-                                    '--publish', '127.0.0.1:18400:9010', 'docker.io/sbx/codex:latest'])
-        self.assertEqual(calls[10], ['engine-check', 'report'])
+        # The helper builds the arguments from the state; Bash passes them on literally.
+        self.assertEqual(calls[5], ['transport', 'create', '--name', 'demo-test', '--publish', '127.0.0.1:18400:9010',
+                                    '/repo with spaces'])
+        self.assertEqual(calls[11], ['engine-check', 'report'])
         self.assertIn('next: localvm agent test', result.stdout)
         self.assert_stops_at_each_guard('create', ['demo-test'], expected, expected[1:-1],
                                         phase='prepared', vm_id='')
-
-    def test_clone_create_mounts_only_the_repository_through_sbx_clone(self):
-        result, calls = self.execute('create', 'demo-test', phase='prepared', vm_id='', mode='clone', agent='claude')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls[4], ['transport', 'create', '--name', 'demo-test', '--clone', '--skills=off',
-                                    '--static-mcp=none', '--cpus', '2', '--memory', '2g',
-                                    '--publish', '127.0.0.1:18400:9010', 'docker.io/sbx/claude:latest',
-                                    '/repo with spaces'])
 
     def test_start_orders_envelope_auth_and_engine_before_literal_prompt(self):
         prompt = 'spaces "quotes"\n$(fictive) ; `fictive`'
@@ -216,7 +210,7 @@ class BashLifecycleTests(unittest.TestCase):
         self.assertFalse((self.root / 'private state/.demo-t3.lock').exists())
 
     def test_handoff_to_a_new_instance_reads_the_source_then_creates_carries_and_opens_it(self):
-        expected = ['context', 'resolve-handoff', 'handoff-read', 'fields', 'create-guard', 'transport',
+        expected = ['context', 'resolve-handoff', 'handoff-read', 'fields', 'create-guard', 'create-args', 'transport',
                     'record-created', 'network', 'envelope', 'fields', 'seed', 'carry', 'engine-check', 'ready',
                     'fields', 'auth', 'engine-check', 'interactive']
         new = {'new': True, 'phase': 'prepared', 'vm_id': '', 'source': 'demo-t1'}
@@ -342,8 +336,8 @@ class BashLifecycleTests(unittest.TestCase):
         result, calls = self.execute('agent', 't2', '--agent', 'claude', '--port', '18401', '--commit', 'v1',
                                      phase='prepared', vm_id='', new=True, agent='claude')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual([c[0] for c in calls][:6], ['context', 'resolve', 'prepare', 'fields', 'create-guard',
-                                                     'transport'])
+        self.assertEqual([c[0] for c in calls][:7], ['context', 'resolve', 'prepare', 'fields', 'create-guard',
+                                                     'create-args', 'transport'])
         self.assertEqual(calls[1], ['resolve', 'agent', 't2', 'claude', 'true'])
         self.assertEqual(calls[2], ['prepare', 'claude', 'v1', '18401', 'false'])
         self.assertEqual(calls[-1], SESSION)
@@ -426,6 +420,11 @@ class BashLifecycleTests(unittest.TestCase):
                 result, calls = self.execute(action)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(calls, [['context'], [action]])
+        for extra in (['edit'], ['--path']):
+            with self.subTest(extra=extra):
+                result, calls = self.execute('config', *extra)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(calls, [['context'], ['config', *extra]])
         self.assertFalse(list((self.root / 'private state').glob('.*.lock')))
         _, calls = self.execute('init', '--mode', 'clone')
         self.assertEqual(calls, [['init', '', 'clone']])

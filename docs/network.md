@@ -53,10 +53,12 @@ blocks some UDP destinations, notably local-network destinations, even with an o
 
 ## Changing profile
 
-Changing either key changes the [binding](configuration.md#binding): an existing instance must keep
-its original configuration to remain usable, so finish its review, apply, export and destroy before
-editing it. To keep it alongside a new open instance, use a separate external configuration with a
-different namespace and select it with `--config`.
+Both keys are fixed when an instance is created: a change applies to the instances created after
+it, and existing instances keep their profile, so a restricted and an open instance can run side by
+side. To change the profile of an instance, create a new one. The `network` list is different:
+destinations you add reach existing instances at their next `agent`, `handoff` or `create`, and
+destinations you remove stay granted to them. See
+[Changing the configuration](configuration.md#changing-the-configuration).
 
 Do not add wildcard rules manually: a restricted instance will correctly refuse them. localvm never
 resets global policy to make a profile work.

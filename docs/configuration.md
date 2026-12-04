@@ -38,13 +38,21 @@ Unknown keys are refused.
 9010, Python tests, and the Docker Hub destinations its image pull needs. `examples/init-demo.sh`
 runs `localvm init`, then adds these keys.
 
-## Binding
+## Changing the configuration
 
-localvm hashes the validated configuration and saves that hash, the binding, in each instance. Any
-change to the configuration, the mode and the optional keys included, changes the binding. An absent
-optional key is hashed as absent, so writing a default explicitly (`"network_mode": "restricted"`)
-changes it too. Existing instances then refuse to run, and you prepare new ones: finish an
-instance's review, apply and destroy before editing its configuration.
+`localvm config edit` opens a copy of the file in your editor and saves it only if it is valid. An
+instance keeps what it was created with, saved in its state; the configuration applies to new
+instances, with three exceptions:
+
+| Key | Existing instances |
+|---|---|
+| `review`, `adapter` | Read at each command: a change applies now |
+| `network` | An added destination is granted at the next `agent`, `handoff` or `create`; a removed one stays granted |
+| `mode`, `ports`, `resources`, `agents`, `network_mode`, `network_udp` | Fixed at creation: a change applies to new instances only |
+| `namespace`, `repo` | `config edit` refuses a change while instances exist |
+
+To give an instance new settings, create a new one. A handoff stays within one mode: after a change
+of `mode`, an instance of the old mode can hand over only to an existing instance of that mode.
 
 ## Adapting a project
 

@@ -517,7 +517,7 @@ class PortTests(unittest.TestCase):
             (self.root / name).mkdir()
             (self.root / name / 'state.json').write_text(json.dumps(
                 {'name': name, 'phase': phase, 'mode': 'snapshot', 'agent': 'claude', 'port': 22010,
-                 'id': vm_id, 'project_binding': self.config['binding']}))
+                 'id': vm_id}))
         listing = {'fixture-a': {'id': 'id-a', 'status': 'running'}, 'fixture-c': {'id': 'other', 'status': 'running'}}
         output = io.StringIO()
         with patch.object(dev, 'listing', return_value=listing), patch('sys.stdout', output):
@@ -668,6 +668,27 @@ class ShellAndRemovalTests(unittest.TestCase):
                 self.assertEqual(json.loads((directory / 'state.json').read_text())['phase'], 'removed')
 
 
+class ConfigurationChangeTests(unittest.TestCase):
+    def test_added_network_destinations_join_the_instance_and_removed_ones_stay(self):
+        with tempfile.TemporaryDirectory() as raw:
+            directory = Path(raw)
+            state = {**STATE, 'phase': 'ready', 'id': 'x', 'network': ['old.example:443', 'kept.example:443']}
+            config = {**CONFIG, 'network': ['kept.example:443', 'new.example:443']}
+            with patch.object(dev, 'owned'), patch.object(dev, 'policy_check'), \
+                    patch.object(dev, 'sync_network') as sync_network:
+                host.instance_operation(config, directory, state, 'network', [])
+            expected = ['old.example:443', 'kept.example:443', 'new.example:443']
+            self.assertEqual(sync_network.call_args.args[0]['network'], expected)
+            self.assertEqual(json.loads((directory / 'state.json').read_text())['network'], expected)
+
+    def test_development_commands_run_the_adapter_of_the_configuration(self):
+        adapter = {'kind': 'commands', **{a: ['make', a] for a in ('build', 'test', 'serve', 'health')}}
+        config = {**CONFIG, 'config': '/config.json', 'adapter': adapter}
+        with patch.object(dev, 'credentials_check'), patch.object(dev, 'development') as development:
+            host.instance_operation(config, Path('/unused'), {**STATE, 'phase': 'ready'}, 'development', ['build'])
+        development.assert_called_once_with({**STATE, 'phase': 'ready'}, adapter, 'build')
+
+
 class VmlessDestroyTests(unittest.TestCase):
     def test_an_instance_without_a_vm_is_retired_after_confirmation_without_a_review(self):
         for state, names in (({**STATE, 'phase': 'prepared'}, ['other']), ({**STATE, 'phase': 'ready', 'id': 'x'}, [])):
@@ -688,7 +709,7 @@ class VmlessDestroyTests(unittest.TestCase):
             names.assert_not_called()
 
     def test_status_reports_a_vanished_vm_instead_of_refusing(self):
-        state = {**STATE, 'phase': 'ready', 'id': 'x', 'source_commit': 'a' * 40, 'project_binding': 'b'}
+        state = {**STATE, 'phase': 'ready', 'id': 'x', 'source_commit': 'a' * 40}
         with patch.object(dev, 'owned', side_effect=snapshot.Refusal('managed VM absent')), \
                 patch('sys.stdout', io.StringIO()) as out:
             host.status(CONFIG, Path('/unused'), state, False)
@@ -728,12 +749,12 @@ class StatusTests(unittest.TestCase):
             self.assertEqual(host.prompt.next_lines('localvm apply a'), ['', '\x1b[1mnext:\x1b[0m localvm apply a'])
 
     def test_status_json_keeps_its_fields_and_a_removed_instance_needs_no_sbx(self):
-        state = {**STATE, 'phase': 'removed', 'source_commit': 'a' * 40, 'project_binding': 'b', 'id': 'x'}
+        state = {**STATE, 'phase': 'removed', 'source_commit': 'a' * 40, 'id': 'x'}
         with patch.object(dev, 'sbx') as sbx, patch('sys.stdout', io.StringIO()) as out:
             host.status(CONFIG, Path('/unused'), state, True)
         sbx.assert_not_called()
         self.assertEqual(set(json.loads(out.getvalue())), {'name', 'mode', 'agent', 'phase', 'port', 'source_commit',
-                                                           'project_binding', 'id', 'state', 'sessions',
+                                                           'id', 'state', 'sessions',
                                                            'network_mode', 'network_udp', 'lineage',
                                                            'handed_over_to'})
         self.assertEqual(json.loads(out.getvalue())['network_mode'], 'restricted')
