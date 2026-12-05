@@ -43,7 +43,8 @@ OUTPUT_LIMIT = 32 * 1024**2
 SETTINGS = {'ssh.agentForwardingEnabled': 'false', 'ssh.agentSocketPath': '',
             'browser.enabled': 'false', 'clipboard.imagePaste': 'false', 'clipboard.textCopy': 'false',
             'claude.chrome': 'false', 'claude.remoteControl': 'false',
-            'env.rememberHostCommands': 'false', 'telemetry.disabled': 'true'}
+            'env.rememberHostCommands': 'false', 'telemetry.disabled': 'true',
+            'mounts.allowSensitiveState': 'false', 'clone.originFromSource': 'false'}
 
 
 class CommandFailed(Refusal):
@@ -463,11 +464,6 @@ def sync_network(state):
     existing = {resource for rule in policy['rules']
                 if rule.get('decision') == 'allow' and rule.get('resource_type') == 'network'
                 for resource in rule.get('resources', [])}
-    denied = {resource for rule in policy['rules'] if rule.get('decision') == 'deny'
-              and rule.get('scope') == 'sandbox:' + state['name']
-              for resource in rule.get('resources', [])}
-    for resource in sorted(BLOCKED_KIT[state['agent']] - denied):
-        sbx('policy', 'deny', 'network', '--sandbox', state['name'], resource)
     if state['network']['mode'] == 'open':
         for protocol in ('tcp', 'udp') if state['network']['udp'] else ('tcp',):
             if not any(r.get('scope') == 'sandbox:' + state['name'] and r.get('decision') == 'allow'

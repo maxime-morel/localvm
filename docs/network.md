@@ -9,6 +9,9 @@ picks one of two profiles with the `network.mode` key of its [configuration](con
 destinations are permitted. Unknown grants, including an unexpected wildcard or UDP grant, are
 refused.
 
+In both profiles, `sbx create` gives a Claude VM deny rules for two kit integrations
+(`mcp-proxy.anthropic.com`, `bridge.claudeusercontent.com`); localvm refuses a VM that lacks them.
+
 **open** is a trade-off: the application can reach any destination, and so can the agent, which
 can then send anything it reads to any server. Use it only when the application cannot work with a
 fixed list.

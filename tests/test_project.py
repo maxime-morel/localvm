@@ -233,6 +233,10 @@ class ConfigTests(unittest.TestCase):
         create = host.expected_create(state)
         second = self.cli('prepare', 'fixture-second', '--agent', 'claude')
         self.assertIn('port 22011', second.stdout)
+        self.assertEqual(host.expected_create(project.read_state(config, 'fixture-second')[1])[5:9],
+                         ['--deny-network', 'bridge.claudeusercontent.com:443',
+                          '--deny-network', 'mcp-proxy.anthropic.com:443'])
+        self.assertNotIn('--deny-network', create)
         self.assertEqual(self.cli('list', '--names').stdout.split(), ['codex', 'second'])
         changes = {'mode': 'clone', 'agents': {'claude': 'docker.io/sbx/claude:latest'},
                    'resources': {'cpus': 4, 'memory': '8g'}, 'ports': {'guest': 8080, 'min': 23010, 'max': 23099},

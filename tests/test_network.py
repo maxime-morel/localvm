@@ -33,6 +33,12 @@ class NetworkTests(unittest.TestCase):
             vm.sync_network(self.state)
         self.assertEqual(sbx.call_count, 1)
 
+    def test_sync_leaves_kit_deny_rules_to_create(self):
+        state = {**self.state, 'agent': 'claude', 'network': {'mode': 'restricted', 'allow': [], 'udp': False}}
+        with patch.object(vm, 'sbx', return_value=b'{"rules": []}') as sbx:
+            vm.sync_network(state)
+        self.assertEqual(sbx.call_args.args, ('policy', 'ls', 'demo-t1', '--json'))
+
     def test_udp_requires_both_explicit_configuration_and_enabled_sbx_features(self):
         state = {**self.state, 'network': {**self.state['network'], 'udp': True}}
         for actual in (b'false', b'unknown'):

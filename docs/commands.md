@@ -201,8 +201,8 @@ agent session.
   read-only, prints no sbx output, secret or URL, uploads nothing, and exits non-zero when a check
   fails.
 - `init-policy`, once, on an sbx install with no sandbox at all: sets the global deny-all network
-  policy, turns off the sbx host integrations and telemetry, and restarts the daemon. It refuses
-  while any sandbox exists.
+  policy and the sbx host settings that localvm checks (host integrations, telemetry and mounts
+  over sbx's own state off), and restarts the daemon. It refuses while any sandbox exists.
 - `status` says where an instance stands, for people; `status --json` gives the same facts to
   scripts.
 - `shell` opens `bash` in the VM, in the agent's working directory, as the agent's user: to inspect
