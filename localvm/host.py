@@ -60,6 +60,7 @@ def init_guard():
 def expected_create(state):
     argv = ['create', '--name', state['name'], *(['--clone'] if state['mode'] == 'clone' else []),
             '--skills=off', '--static-mcp=none',
+            *(arg for resource in sorted(dev.BLOCKED_KIT[state['agent']]) for arg in ('--deny-network', resource)),
             '--cpus', str(state['resources']['cpus']), '--memory', state['resources']['memory'],
             '--publish', f"127.0.0.1:{state['port']}:{state['guest_port']}", state['kit']]
     return argv + ([state['repo']] if state['mode'] == 'clone' else [])
@@ -602,7 +603,8 @@ def check_environment():
 
 def check_settings():
     fixes = dev.settings_fixes()
-    return not fixes, 'run ' + '; '.join(fixes) if fixes else 'host integrations and telemetry off'
+    return not fixes, ('run ' + '; '.join(fixes) if fixes
+                       else 'host integrations, telemetry and sensitive-state mounts off')
 
 
 def check_policy():
