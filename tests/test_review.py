@@ -48,8 +48,8 @@ class GuestExportTests(unittest.TestCase):
             self.assertNotIn(b'diff --git a/code.txt', patch_bytes)
             for name in ('.claude/settings.json', '.github/workflows/ci.yml', 'Makefile', '.env'):
                 self.assertIn(name, review.control_paths(patch_bytes))
-            message = review.warning(patch_bytes)
-            self.assertIn('CAN be present', message)
+            message = review.text(review.changes(patch_bytes, patch_bytes)).decode()
+            self.assertIn('Control files (or paths excluded', message)
             self.assertIn('--allow-control-files', message)
             self.assertEqual(changes(work, base), patch_bytes)
             # Real Git maintenance must not make otherwise exportable work inaccessible.
@@ -213,8 +213,18 @@ class RenderingTests(unittest.TestCase):
     def test_warning_and_summary_escape_unusual_paths(self):
         hostile = (b'diff --git "a/odd\\nfile" "b/odd\\nfile"\n'
                    b'diff --git a/\x1b]52;c;payload b/\x1b]52;c;payload\n')
-        self.assertNotIn('\x1b', review.warning(hostile))
+        warning = review.text(review.changes(hostile, hostile)).decode()
+        self.assertNotIn('\x1b', warning)
+        self.assertIn('  +0  -0  "\\u001b]52;c;payload"\n', warning)
         self.assertNotIn('\x1b', review.summary(hostile))
+
+    def test_paths_are_quoted_only_when_json_changes_them(self):
+        self.assertEqual(review.shown('src/app.py'), 'src/app.py')
+        self.assertEqual(review.shown('a b/c-d_e.txt'), 'a b/c-d_e.txt')
+        for name, quoted in (('caf\u00e9.txt', '"caf\\u00e9.txt"'), ('a"b', '"a\\"b"'), ('a\\b', '"a\\\\b"'),
+                             ('x\u202ey', '"x\\u202ey"'), ('a\tb', '"a\\tb"')):
+            with self.subTest(name=name):
+                self.assertEqual(review.shown(name), quoted)
         self.assertTrue(review.control_paths(b'diff --git "a/odd\\nfile" "b/odd\\nfile"\n'))
 
     def test_control_names_cover_build_tools_in_any_case(self):
@@ -245,9 +255,9 @@ class RenderingTests(unittest.TestCase):
         for name in ('AGENTS.md', '.github/workflows/ci.yml', 'Makefile', 'Dockerfile', '.claude/settings.json'):
             with self.subTest(builtin=name):
                 self.assertTrue(flagged(name))
-        message = review.warning(b'diff --git a/scripts/run b/scripts/run\n', extra)
-        self.assertIn('"scripts/run"', message)
-        self.assertIn('none identified', review.warning(b'diff --git a/scripts/run b/scripts/run\n'))
+        diff = b'diff --git a/scripts/run b/scripts/run\n'
+        self.assertIn('\n  scripts/run\n', review.text(review.changes(diff, diff, extra)).decode())
+        self.assertIn('Control files: none detected', review.text(review.changes(diff, diff)).decode())
 
     def test_the_docs_list_every_built_in_control_entry(self):
         section = (CHECKOUT / 'docs' / 'control-files.md').read_text()
@@ -257,16 +267,21 @@ class RenderingTests(unittest.TestCase):
 
     def test_a_carriage_return_cannot_fake_a_header(self):
         diff = (b'diff --git a/app.py b/app.py\n@@ -1 +1,2 @@\n+x\rdiff --git a/AGENTS.md b/AGENTS.md\n+y\n')
-        self.assertEqual(review.summary(diff), '  +2 -0  "app.py"')
+        self.assertEqual(review.summary(diff), '  +2  -0  app.py\n')
         self.assertEqual(review.control_paths(diff), [])
 
     def test_summary_counts_hunk_lines_only(self):
         diff = (b'diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,2 @@\n'
                 b'-old\n+new\n+++ looks like a header\n context\n')
-        self.assertEqual(review.summary(diff), '  +2 -1  "app.py"')
+        self.assertEqual(review.summary(diff), '  +2  -1  app.py\n')
+
+    def test_summary_aligns_the_counts(self):
+        diff = (b'diff --git a/a.py b/a.py\n@@ -1 +1,12 @@\n' + b'+x\n' * 12
+                + b'diff --git a/b.py b/b.py\n@@ -1,100 +1 @@\n' + b'-y\n' * 100)
+        self.assertEqual(review.summary(diff), '  +12    -0  a.py\n   +0  -100  b.py\n')
 
     def test_render_escapes_vm_controls_and_adds_only_its_own_colors(self):
-        document = b'+\x1b]8;;https://example.invalid\x07link\x1b]8;;\x07\n-\xe2\x80\xae reversed\n plain\n'
+        document = [('', b'+\x1b]8;;https://example.invalid\x07link\x1b]8;;\x07\n-\xe2\x80\xae reversed\n plain\n')]
         plain = review.render(document, False)
         self.assertNotIn('\x1b', plain)
         self.assertNotIn('‮', plain)
@@ -274,17 +289,28 @@ class RenderingTests(unittest.TestCase):
         self.assertEqual(colored.count('\x1b'), 4)
         self.assertTrue(colored.startswith('\x1b[32m+\\u001b]8;;'))
 
+    def test_only_our_own_parts_look_like_titles_commits_or_warnings(self):
+        fake = b'=== commit 2/2  0000000  demo-a (claude)\nControl files: none detected\nFiles changed\n'
+        document = [('title', b'Files changed\n'), ('commit', b'=== commit 1/1\n'), ('alert', b'Control files:\n'),
+                    ('', fake)]
+        lines = review.render(document, True).split('\n')
+        self.assertEqual(lines[:3], ['\x1b[1mFiles changed\x1b[0m', '\x1b[1;33m=== commit 1/1\x1b[0m',
+                                     '\x1b[31mControl files:\x1b[0m'])
+        # The same text from the VM gets no style: only a diff line is colored.
+        self.assertEqual(lines[3:], fake.decode().rstrip('\n').split('\n'))
+        self.assertEqual(review.text(document), b'Files changed\n=== commit 1/1\nControl files:\n' + fake)
+
     def test_without_a_terminal_the_review_is_printed_not_paged(self):
         output = io.StringIO()
         with patch('sys.stdout', output), patch.object(review.subprocess, 'run') as run:
-            review.show(b'+\x1b[2Jline\n\n', pager=True)
+            review.show([('', b'+\x1b[2Jline\n\n')], pager=True)
         run.assert_not_called()
         self.assertEqual(output.getvalue(), '+\\u001b[2Jline\n')
 
     def test_the_pager_keeps_the_text_on_screen_and_stays_secure(self):
         with patch.object(review.sys.stdout, 'isatty', return_value=True), \
                 patch.object(review.subprocess, 'run') as run:
-            review.show(b'+line', pager=True)
+            review.show([('', b'+line')], pager=True)
         self.assertEqual(run.call_args.args[0], ['less', '-R', '-X', '-F'])
         self.assertEqual(run.call_args.kwargs['env']['LESSSECURE'], '1')
 
@@ -313,7 +339,7 @@ class SnapshotApplyTests(unittest.TestCase):
             (work / name).write_text(content)
         with patch.object(dev, 'series', return_value=series(work, base)):
             document = review.review_snapshot(self.directory, self.state)
-        return document
+        return review.text(document)
 
     def vm(self):
         """A fresh VM work tree from the imported commit, and its base."""
@@ -326,7 +352,7 @@ class SnapshotApplyTests(unittest.TestCase):
     def review_vm(self, work, base, squash=False):
         with patch.object(dev, 'series', return_value=series(work, base)), \
                 patch.object(dev, 'diff', return_value=changes(work, base)):
-            return review.review_snapshot(self.directory, self.state, squash=squash)
+            return review.text(review.review_snapshot(self.directory, self.state, squash=squash))
 
     def branch_log(self):
         return git(self.repo, 'log', '--format=%an <%ae>|%cn|%B%x00', f'{self.state["source_commit"]}..localvm/demo-a'
@@ -339,8 +365,10 @@ class SnapshotApplyTests(unittest.TestCase):
 
     def test_apply_creates_a_branch_from_the_reviewed_patch_and_touches_nothing_else(self):
         document = self.reviewed({'app.py': 'print(2)\n', 'new.txt': 'hello\n'})
-        self.assertIn(b'"new.txt"', document)
-        self.assertIn(b'none identified', document)
+        self.assertIn(f'localvm review demo-a (snapshot)\n  imported  {self.state["source_commit"][:12]}\n'
+                      f'  patch     {self.directory / self.state["review"]["patch"]}\n\n'
+                      'Files changed, applied as one commit\n  +1  -1  app.py\n  +1  -0  new.txt\n\n'
+                      'Control files: none detected (not a safety guarantee).\n'.encode(), document)
         # A dirty tree and a moved HEAD are fine now: the branch is based on the imported commit.
         (self.repo / 'later.txt').write_text('operator work\n')
         commit(self.repo, 'later')
@@ -483,8 +511,8 @@ class SnapshotApplyTests(unittest.TestCase):
         output = io.StringIO()
         with patch.object(dev, 'series', return_value=series(work, base)), patch.object(host, 'quiet'), \
                 patch('sys.stdout', output):
-            host.instance_operation(config, self.directory, self.state, 'review', ['false', 'false'])
-        self.assertIn('"scripts/release"', output.getvalue().split('none identified')[0])
+            host.instance_operation(config, self.directory, self.state, 'review', ['print', 'false'])
+        self.assertIn('Control files (or paths excluded from the VM\'s input):\n  scripts/release\n', output.getvalue())
         self.assertTrue(output.getvalue().endswith('next: localvm apply a\n'))
         with self.assertRaisesRegex(Refusal, 'control files:\n  "scripts/release"'):
             host.instance_operation(config, self.directory, self.state, 'apply', ['false', '', 'false', 'false'])
@@ -509,7 +537,7 @@ class SnapshotApplyTests(unittest.TestCase):
                     patch.object(host, 'quiet'), patch.object(host.prompt, 'interactive', return_value=True), \
                     patch.object(host.prompt, 'ask', return_value=answer) as ask, \
                     patch.object(review, 'show'), patch('sys.stdout', io.StringIO()) as out:
-                host.instance_operation(config, self.directory, self.state, 'review', ['true', 'false'])
+                host.instance_operation(config, self.directory, self.state, 'review', ['pager', 'false'])
                 ask.assert_called_once_with('\napply now? [y/N] ')
                 self.assertEqual(bool(git(self.repo, 'for-each-ref', 'refs/heads/localvm/demo-a')), applied)
                 self.assertIn('  git merge localvm/demo-a' if applied else 'next: localvm apply a', out.getvalue())
@@ -518,9 +546,48 @@ class SnapshotApplyTests(unittest.TestCase):
         with patch.object(dev, 'series', return_value=series(work, git(work, 'rev-parse', 'HEAD').decode().strip())), \
                 patch.object(host, 'quiet'), patch.object(host.prompt, 'interactive', return_value=True), \
                 patch.object(host.prompt, 'ask') as ask, patch('sys.stdout', io.StringIO()) as out:
-            host.instance_operation(config, self.directory, self.state, 'review', ['false', 'false'])
+            host.instance_operation(config, self.directory, self.state, 'review', ['print', 'false'])
         ask.assert_not_called()
         self.assertTrue(out.getvalue().endswith('next: localvm destroy a\n'))
+
+    def test_export_writes_the_plain_review_and_asks_nothing(self):
+        work, base = self.vm()
+        (work / 'app.py').write_text('print(2)\n')
+        commit(work, 'Agent \x1b[31mcommit')
+        (work / 'Makefile').write_text('all:\n\t\x1b]52;c;x\x07\n')
+        by_default = {'namespace': 'demo', 'review': {'output': 'file'}}
+        for config, output in (({'namespace': 'demo'}, 'file'), (by_default, '')):
+            with self.subTest(output=output), patch.object(dev, 'series', return_value=series(work, base)), \
+                    patch.object(host, 'quiet'), patch.object(host.prompt, 'interactive', return_value=True), \
+                    patch.object(host.prompt, 'ask') as ask, patch.object(review, 'show') as show, \
+                    patch('sys.stdout', io.StringIO()) as out:
+                host.instance_operation(config, self.directory, self.state, 'review', [output, 'false'])
+            ask.assert_not_called()
+            show.assert_not_called()
+            path = Path(out.getvalue().split('\n')[0].removeprefix('review: '))
+            self.assertEqual(out.getvalue(), f'review: {path}\n\nnext: localvm apply a\n')
+            self.assertRegex(path.name, r'^review-[0-9a-f]{16}\.txt$')
+            self.assertEqual(path.parent, self.directory)
+            exported = path.read_text()
+            self.assertNotIn('\x1b', exported)
+            self.assertIn('\\u001b]52;c;x\\u0007', exported)
+            self.assertTrue(exported.startswith('localvm review demo-a (snapshot)\n'))
+            self.assertIn('\nControl files (or paths excluded from the VM\'s input):\n  Makefile\n', exported)
+        # The same review gives the same file; apply still uses the saved review.
+        self.assertEqual(len(list(self.directory.glob('review-*.txt'))), 1)
+        with patch('sys.stdout', io.StringIO()):
+            review.apply(self.directory, self.state, True, '')
+        self.assertEqual(git(self.repo, 'show', 'localvm/demo-a:app.py'), b'print(2)\n')
+
+    def test_the_project_output_yields_to_no_pager(self):
+        self.reviewed({'app.py': 'print(2)\n'})
+        work = self.root / 'work'
+        config = {'namespace': 'demo', 'review': {'output': 'file'}}
+        with patch.object(dev, 'series', return_value=series(work, git(work, 'rev-parse', 'HEAD').decode().strip())), \
+                patch.object(host, 'quiet'), patch('sys.stdout', io.StringIO()) as out:
+            host.instance_operation(config, self.directory, self.state, 'review', ['print', 'false'])
+        self.assertTrue(out.getvalue().startswith('localvm review demo-a (snapshot)\n'))
+        self.assertEqual(list(self.directory.glob('review-*.txt')), [])
 
     def test_apply_refuses_a_tampered_patch_nothing_reviewed_and_ref(self):
         with self.assertRaisesRegex(Refusal, 'run localvm review a first'):
@@ -576,15 +643,19 @@ class SnapshotApplyTests(unittest.TestCase):
         (work / 'app.py').write_text('print(2)\n')
         first = commit(work, 'Parse \x1b[31mthe input\n\nSigned-off-by: Operator <op@example.com>')
         (work / 'notes.txt').write_text('notes\n')
-        commit(work, 'Add notes')
+        second = commit(work, 'Add notes')
         (work / 'app.py').write_text('print(3)\n')
         document = self.review_vm(work, base)
         digest = self.state['review']['series_sha256']
-        self.assertIn(b'3 commits, applied one by one:', document)
-        self.assertIn(f'  1/3  {first[:11]}  demo-a (claude)  Parse [31mthe input  +1 -1, 1 file'.encode(), document)
-        self.assertIn(b'  3/3  uncommitted  demo-a (claude)  localvm: uncommitted work from demo-a', document)
-        self.assertIn(f'message:\n    Parse [31mthe input\n    \n    Instance: demo-a\n'
-                      f'    Reviewed: sha256:{digest}\n'.encode(), document)
+        self.assertIn(f'3 commits, applied one by one\n'
+                      f'  1/3  {first[:11]}  claude  +1 -1  1 file  Parse [31mthe input\n'
+                      f'  2/3  {second[:11]}  claude  +1 -0  1 file  Add notes\n'
+                      f'  3/3  uncommitted  claude  +1 -1  1 file  localvm: uncommitted work from demo-a\n\n'
+                      'Files changed\n  +1  -1  app.py\n  +1  -0  notes.txt\n'.encode(), document)
+        self.assertIn(f'\n=== commit 1/3  {first[:11]}  demo-a (claude)\n    Parse [31mthe input\n\n'
+                      f'    Instance: demo-a\n    Reviewed: sha256:{digest}\n\n  +1  -1  app.py\n\ndiff --git'.encode(),
+                      document)
+        self.assertIn(b'\n=== commit 3/3  uncommitted  demo-a (claude)\n', document)
         self.assertNotIn(b'Signed-off-by', document)
         before = self.untouched()
         message = review.apply(self.directory, self.state, False, '')
@@ -609,7 +680,7 @@ class SnapshotApplyTests(unittest.TestCase):
         (work / 'new.txt').write_text('new\n')
         document = self.review_vm(work, base, squash=True)
         self.assertNotIn(b'applied one by one', document)
-        self.assertIn(b'files:\n  +1 -1  "app.py"', document)
+        self.assertIn(b'Files changed, applied as one commit\n  +1  -1  app.py\n  +1  -0  new.txt\n', document)
         review.apply(self.directory, self.state, False, '')
         squashed = git(self.repo, 'rev-parse', 'localvm/demo-a^{tree}')
         self.assertEqual(git(self.repo, 'rev-parse', 'localvm/demo-a^').decode().strip(), self.state['source_commit'])
@@ -633,10 +704,10 @@ class SnapshotApplyTests(unittest.TestCase):
         (work / 'app.py').write_text('print(2)\n')
         commit(work, 'Remove CI')
         document = self.review_vm(work, base)
-        self.assertIn(b'files changed in total:\n  +1 -1  "app.py"\n', document)
-        self.assertIn(b'  ".github/workflows/x.yml"', document.split(b'=== commit')[0])
-        self.assertIn(b'+1 -0, 1 file, control files', document)
-        self.assertIn(b'control files: ".github/workflows/x.yml"\n', document)
+        self.assertIn(b'Files changed\n  +1  -1  app.py\n', document)
+        self.assertIn(b'  .github/workflows/x.yml\n', document.split(b'=== commit')[0])
+        first = document.split(b'=== commit 1/2')[1].split(b'=== commit 2/2')[0]
+        self.assertIn(b'\n  +1  -0  .github/workflows/x.yml\nControl files: .github/workflows/x.yml\n\n', first)
         with self.assertRaisesRegex(Refusal, 'control files:\n  ".github/workflows/x.yml"'):
             review.apply(self.directory, self.state, False, '')
         self.assertFalse(git(self.repo, 'for-each-ref', 'refs/heads/localvm/'))
@@ -692,7 +763,7 @@ class SnapshotApplyTests(unittest.TestCase):
             with self.subTest(config=config), patch.object(dev, 'series', return_value=series(work, base)), \
                     patch.object(dev, 'diff', return_value=changes(work, base)), patch.object(host, 'quiet'), \
                     patch('sys.stdout', io.StringIO()) as out:
-                host.instance_operation(config, self.directory, self.state, 'review', ['false', 'false'])
+                host.instance_operation(config, self.directory, self.state, 'review', ['print', 'false'])
                 self.assertEqual('applied one by one' in out.getvalue(), per_commit)
 
     def test_a_patch_without_a_final_newline_cannot_hide_the_next_commit_s_control_file(self):
@@ -700,8 +771,9 @@ class SnapshotApplyTests(unittest.TestCase):
         second = b'diff --git a/Makefile b/Makefile\nnew file mode 100644\n'
         series = {'total': review.encoded(first), 'commits': [
             review.entry('demo-a', 'claude', 'One', first, 'a' * 40), review.entry('demo-a', 'claude', 'Two', second, 'b' * 40)]}
-        document = review.series_document(series, 'c' * 64)
-        self.assertIn(b'  "Makefile"', document.split(b'=== commit')[0])
+        document = review.text(review.series_document(series, 'c' * 64))
+        self.assertIn(b'\n  Makefile\n', document.split(b'=== commit')[0])
+        self.assertIn(b'\n+a\n=== commit 2/2', document)
 
     def test_a_changed_or_inconsistent_saved_review_is_refused(self):
         work, base = self.vm()
@@ -772,8 +844,8 @@ class CloneTests(unittest.TestCase):
         tip = self.agent_commit({'app.py': 'print(2)\n'}, message='\x1b]52;c;payload\x07 subject')
         document = review.review_clone(self.directory, self.state)
         self.assertEqual(self.state['review']['branches'], {'main': tip})
-        self.assertEqual(self.state['review']['sha256'], hashlib.sha256(document).hexdigest())
-        self.assertIn(b'+print(2)', document)
+        self.assertEqual(self.state['review']['sha256'], hashlib.sha256(review.text(document)).hexdigest())
+        self.assertIn(b'+print(2)', review.text(document))
         self.assertNotIn('\x1b]52', review.render(document, False))
 
     def test_apply_creates_a_branch_at_the_reviewed_commit_without_touching_the_current_one(self):
@@ -842,7 +914,8 @@ class CloneTests(unittest.TestCase):
     def test_clone_apply_refuses_project_control_paths_unless_allowed(self):
         tip = self.agent_commit({'docs/Deploy.SH': 'echo deploy\n'})
         extra = ['deploy.sh']
-        self.assertIn(b'"docs/Deploy.SH"', review.review_clone(self.directory, self.state, extra).split(b'diff --git')[0])
+        document = review.text(review.review_clone(self.directory, self.state, extra))
+        self.assertIn(b'\n  docs/Deploy.SH\n', document.split(b'=== commit')[0])
         with self.assertRaisesRegex(Refusal, 'control files'):
             review.apply(self.directory, self.state, False, '', extra=extra)
         review.apply(self.directory, self.state, True, '', extra=extra)
@@ -877,13 +950,16 @@ class CloneTests(unittest.TestCase):
 
     def test_the_review_warns_that_uncommitted_vm_changes_are_not_part_of_it(self):
         self.agent_commit({'app.py': 'print(2)\n'})
-        self.assertNotIn(b'WARNING', review.review_clone(self.directory, self.state))
+        self.assertNotIn(b'uncommitted', review.text(review.review_clone(self.directory, self.state)))
         self.vm_clean.stop()
         with patch.object(clone, 'vm_clean', return_value=False):
             document = review.review_clone(self.directory, self.state)
         self.vm_clean.start()
-        self.assertIn(b'WARNING: the VM has uncommitted changes. They are NOT part of this review.\n'
-                      b'Ask the agent to commit them, then review again.', document.split(b'base:')[0])
+        warning = (b'The VM has uncommitted changes: they are NOT part of this review.\n'
+                   b'Ask the agent to commit them, then review again.\n')
+        self.assertIn(('alert', warning), document)
+        base = self.state['base'][:12].encode()
+        self.assertIn(b'  base      main at ' + base + b'\n\n' + warning + b'\nBranch main:', review.text(document))
 
     def destroy_check(self, head, clean=True):
         with patch.object(dev, 'owned', return_value={'sessions': 0}), patch.object(dev, 'names', return_value=['demo-c']), \
@@ -903,12 +979,12 @@ class CloneTests(unittest.TestCase):
             self.destroy_check(tip)
 
     def test_empty_clone_review_is_compact_and_pending_edits_never_suggest_destroy(self):
-        document = review.review_clone(self.directory, self.state)
+        document = review.text(review.review_clone(self.directory, self.state))
         self.assertEqual(document, b'localvm review demo-c (clone)\nno new commits to apply.')
         with patch.object(clone, 'vm_clean', return_value=False), patch.object(host, 'quiet'), \
                 patch('sys.stdout', io.StringIO()) as out:
-            host.review_operation({'namespace': 'demo'}, self.directory, self.state, False, False)
-        self.assertIn('WARNING: the VM has uncommitted changes', out.getvalue())
+            host.review_operation({'namespace': 'demo'}, self.directory, self.state, 'print', False)
+        self.assertIn('The VM has uncommitted changes', out.getvalue())
         self.assertTrue(out.getvalue().endswith('next:\n  localvm agent c    # commit or discard the pending changes\n'
                                                 '  localvm review c\n'))
         self.assertNotIn('next: localvm destroy', out.getvalue())
@@ -931,11 +1007,12 @@ class CloneTests(unittest.TestCase):
     def test_clone_commits_are_reviewed_one_by_one_and_rewritten_with_clean_messages(self):
         first = self.agent_commit({'app.py': 'print(2)\n'}, message='Fix \x1b]52;c;x\x07it\n\nCo-authored-by: X <x@y>')
         second = self.agent_commit({'notes.txt': 'notes\n'}, message='Add notes')
-        document = review.review_clone(self.directory, self.state)
+        document = review.text(review.review_clone(self.directory, self.state))
         digest = self.state['review']['series_sha256']
-        self.assertIn(f'=== branch main at {second}, from {self.state["base"]}\n2 commits, applied one by one:'.encode(),
-                      document)
-        self.assertIn(f'  1/2  {first[:11]}  demo-c (claude)  Fix ]52;c;xit'.encode(), document)
+        self.assertIn(f'\nBranch main: 2 commits on {self.state["base"][:12]}, applied one by one\n'
+                      f'  1/2  {first[:11]}  claude  +1 -1  1 file  Fix ]52;c;xit\n'
+                      f'  2/2  {second[:11]}  claude  +1 -0  1 file  Add notes\n'.encode(), document)
+        self.assertIn(f'\n=== commit 2/2  {second[:11]}  demo-c (claude)\n'.encode(), document)
         self.assertNotIn(b'Co-authored-by', document)
         message = review.apply(self.directory, self.state, False, '')
         self.assertIn('2 reviewed commits of the VM branch main, on', message)
@@ -952,11 +1029,11 @@ class CloneTests(unittest.TestCase):
         self.agent_commit({'app.py': 'print(2)\n'}, branch='main', message='Main work')
         git(self.vm, 'merge', '-q', '--no-ff', '-m', 'Merge side', 'side')
         tip = git(self.vm, 'rev-parse', 'HEAD').decode().strip()
-        document = review.review_clone(self.directory, self.state, squash=False)
-        main = document.split(b'=== branch main')[1].split(b'=== branch side')[0]
-        self.assertIn(b'2 commits, applied one by one:', main)
+        document = review.text(review.review_clone(self.directory, self.state, squash=False))
+        main = document.split(b'\nBranch main: ')[1].split(b'\nBranch side: ')[0]
+        self.assertTrue(main.startswith(b'2 commits on '))
         self.assertNotIn(b'Makefile', main)  # Net effect of the side branch: nothing.
-        self.assertIn(b'"Makefile"', document.split(b'=== branch side')[1])
+        self.assertIn(b'\n  Makefile\n', document.split(b'\nBranch side: ')[1])
         review.apply(self.directory, self.state, False, 'main')
         self.assert_applied(tip)
         self.assertEqual(git(self.repo, 'log', '--format=%s', '--first-parent', f'{self.state["base"]}..localvm/demo-c'),
@@ -968,8 +1045,10 @@ class CloneTests(unittest.TestCase):
     def test_clone_squash_writes_one_commit_with_the_vm_files(self):
         self.agent_commit({'app.py': 'print(2)\n'}, message='One')
         tip = self.agent_commit({'app.py': 'print(3)\n'}, message='Two')
-        document = review.review_clone(self.directory, self.state, squash=True)
-        self.assertIn(b'apply makes one commit\nfiles:\n  +1 -1  "app.py"', document)
+        document = review.text(review.review_clone(self.directory, self.state, squash=True))
+        self.assertIn(f'\nBranch main: commits on {self.state["base"][:12]}, applied as one commit\n'
+                      f'  {tip[:7]} Agent <agent@example.invalid>\n      Two\n'.encode(), document)
+        self.assertIn(b'\n\nFiles changed\n  +1  -1  app.py\n', document)
         self.assertIn('as one commit of the VM branch main', review.apply(self.directory, self.state, False, ''))
         self.assert_applied(tip)
         self.assertEqual(git(self.repo, 'rev-list', '--count', f'{self.state["base"]}..localvm/demo-c'), b'1\n')

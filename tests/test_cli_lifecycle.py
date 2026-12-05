@@ -391,9 +391,15 @@ class BashLifecycleTests(unittest.TestCase):
 
     def test_review_apply_and_status_pass_their_options_literally(self):
         _, calls = self.execute('review', 'demo-test', '--no-pager')
-        self.assertEqual(calls[-1], ['review', 'false', 'false'])
+        self.assertEqual(calls[-1], ['review', 'print', 'false'])
+        _, calls = self.execute('review', 'demo-test', '--export')
+        self.assertEqual(calls[-1], ['review', 'file', 'false'])
         _, calls = self.execute('review', 'demo-test', '--squash')
-        self.assertEqual(calls[-1], ['review', 'true', 'true'])
+        self.assertEqual(calls[-1], ['review', '', 'true'])
+        result, calls = self.execute('review', 'demo-test', '--export', '--no-pager')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('use --no-pager or --export, not both', result.stderr)
+        self.assertNotIn(['review', 'file', 'false'], calls)
         _, calls = self.execute('apply', 'demo-test')
         self.assertEqual(calls[-1], ['apply', 'false', '', 'false', 'false'])
         _, calls = self.execute('apply', 'demo-test', '--allow-control-files', '--ref', 'feature/x', '--replace',
@@ -667,7 +673,7 @@ class BashLifecycleTests(unittest.TestCase):
                              cwd=self.root).stdout.splitlines()
         self.assertEqual(out[0], 't1 t2')
         self.assertEqual(out[1].split(), ['t1', 't2', '--confirm', '--force'])
-        self.assertEqual(out[2], '--no-pager --squash')
+        self.assertEqual(out[2], '--no-pager --export --squash')
         self.assertEqual(out[3], 't1 t2')
         self.assertEqual(out[4], '--names')
         self.assertEqual(out[5], 'copy-input')

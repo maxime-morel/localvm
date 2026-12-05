@@ -389,7 +389,7 @@ def note(config, directory, state, source, record, choice, send, model, effort) 
         print(f'\nNote: {path}')
         while (answer := prompt.ask('(e)dit, (v)iew, (c)ontinue [c]: ').lower()) not in ('', 'c'):
             if answer == 'v':
-                review.show(path.read_bytes(), pager=True)
+                review.show([('', path.read_bytes())], pager=True)
             elif answer == 'e':
                 edit(path)
         if send == 'true' or prompt.ask(f"Send it as {short}'s first message? [y/N]: ").lower() in ('y', 'yes'):

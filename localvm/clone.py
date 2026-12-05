@@ -135,7 +135,7 @@ def new_work(repo: Path, state: dict) -> dict[str, str]:
 
 
 def log(repo: Path, state: dict, commit: str) -> bytes:
-    return git(repo, *SAFE, 'log', '--no-decorate', '--no-color', '--format=%h %an <%ae>%n    %s',
+    return git(repo, *SAFE, 'log', '--no-decorate', '--no-color', '--format=  %h %an <%ae>%n      %s',
                commit, *exclusions(state))
 
 
