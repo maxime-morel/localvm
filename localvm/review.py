@@ -55,6 +55,11 @@ def squash_default(config: dict) -> bool:
     return config.get('review', {}).get('squash', False)
 
 
+def output_default(config: dict) -> str:
+    """The project's review.output (validated by project.load): pager, or file for --export."""
+    return config.get('review', {}).get('output', 'pager')
+
+
 def control_paths(diff: bytes, extra=()) -> list[str]:
     # Git quotes unusual names. Keep the entire escaped header when parsing is
     # ambiguous: this is a warning inventory, never an allowlist for application.
@@ -79,25 +84,33 @@ def control_paths(diff: bytes, extra=()) -> list[str]:
     return sorted(found)
 
 
-def warning(diff: bytes, extra=()) -> str:
-    paths = control_paths(diff, extra)
-    # Escape controls and Unicode format characters even in malicious filenames.
-    inventory = '\n'.join('  ' + json.dumps(p, ensure_ascii=True) for p in paths)
-    return ('UNTRUSTED CHANGES: read every line before localvm apply.\n'
-            'New agent/MCP settings, hooks, scripts and runtime files CAN be present.\n'
-            'Applying control files can execute code on the host; localvm apply refuses them\n'
-            'without --allow-control-files.\n'
-            'Control or input-excluded paths (remaining paths are also untrusted):\n'
-            + (inventory or '  none identified; this is not a safety guarantee'))
+def shown(path: str) -> str:
+    """A path as is, or quoted with JSON escapes when it holds anything else than printable ASCII
+    (controls, Unicode format characters, quotes, backslashes)."""
+    quoted = json.dumps(path, ensure_ascii=True)
+    return path if quoted == f'"{path}"' else quoted
+
+
+def plural(count: int, word: str) -> str:
+    return f'{count} {word}{"s" * (count != 1)}'
+
+
+def home(path: Path) -> str:
+    """A host path, with the home folder written ~ as the shell reads it back."""
+    return f'~/{path.relative_to(Path.home())}' if path.is_relative_to(Path.home()) else str(path)
+
+
+def fields(*pairs: tuple[str, str]) -> bytes:
+    return ''.join(f'  {label:<10}{value}\n' for label, value in pairs).encode()
 
 
 def rows(diff: bytes) -> list[list]:
-    """[added, removed, quoted path] per file of a Git diff."""
+    """[added, removed, path] per file of a Git diff."""
     found: list[list] = []
     in_hunk = False
     for line in diff.split(b'\n'):
         if line.startswith(b'diff --git '):
-            found.append([0, 0, json.dumps(header_name(line)[0], ensure_ascii=True)])
+            found.append([0, 0, header_name(line)[0]])
             in_hunk = False
         elif line.startswith(b'@@'):
             in_hunk = True
@@ -107,8 +120,37 @@ def rows(diff: bytes) -> list[list]:
 
 
 def summary(diff: bytes) -> str:
-    """One `+added -removed path` line per file of a Git diff."""
-    return '\n'.join(f'  +{a} -{r}  {n}' for a, r, n in rows(diff)) or '  none'
+    """One `+added -removed path` line per file of a Git diff, the counts aligned."""
+    found = rows(diff)
+    if not found:
+        return '  none\n'
+    added, removed = [f'+{a}' for a, _, _ in found], [f'-{r}' for _, r, _ in found]
+    width_a, width_r = max(map(len, added)), max(map(len, removed))
+    return ''.join(f'  {a:>{width_a}}  {r:>{width_r}}  {shown(path)}\n'
+                   for a, r, (_, _, path) in zip(added, removed, found))
+
+
+def changes(total: bytes, controlled: bytes, extra=(), title='Files changed') -> list:
+    """The files changed, then the control files found in them: one line when there are none."""
+    parts = [('title', f'{title}\n'.encode()), ('', summary(total).encode() + b'\n')]
+    paths = control_paths(controlled, extra)
+    untrusted = b'Untrusted changes from the VM: read every line before localvm apply.\n'
+    if not paths:
+        return parts + [('', b'Control files: none detected (not a safety guarantee).\n' + untrusted)]
+    listing = ''.join(f'  {shown(p)}\n' for p in paths)
+    return parts + [('alert', f'Control files (or paths excluded from the VM\'s input):\n{listing}'
+                              'They can run code on this host once applied and used: localvm apply refuses them\n'
+                              'without --allow-control-files.\n'.encode() + untrusted)]
+
+
+# Our own lines on a terminal. A part from the VM is only colored as a diff (color_of): whatever
+# its text, it never looks like a title, a commit or a warning of localvm.
+STYLES = {'title': '1', 'commit': '1;33', 'alert': '31'}
+
+
+def text(document: list) -> bytes:
+    """The review without its styles: what is hashed, exported and compared."""
+    return b''.join(data for _, data in document)
 
 
 def color_of(line: bytes) -> str:
@@ -119,19 +161,21 @@ def color_of(line: bytes) -> str:
     return {b'+': '32', b'-': '31', b'@': '36'}.get(line[:1], '')
 
 
-def render(document: bytes, color: bool) -> str:
+def render(document: list, color: bool) -> str:
     """Escape every terminal control from the VM, then add our own colors only."""
-    lines = []
-    for line in document.split(b'\n'):
-        shown = vm.terminal_text(line.decode('utf-8', 'replace'))
-        code = color_of(line) if color else ''
-        lines.append(f'\x1b[{code}m{shown}\x1b[0m' if code else shown)
-    return '\n'.join(lines)
-
-
-def show(document: bytes, pager: bool) -> None:
+    out = []
+    for style, data in document:
+        lines = []
+        for line in data.split(b'\n'):
+            visible = vm.terminal_text(line.decode('utf-8', 'replace'))
+            code = (STYLES.get(style) or color_of(line)) if color else ''
+            lines.append(f'\x1b[{code}m{visible}\x1b[0m' if code and visible else visible)
+        out.append('\n'.join(lines))
     # Without its trailing empty lines: what follows starts with exactly one.
-    document = document.rstrip(b'\n')
+    return ''.join(out).rstrip('\n')
+
+
+def show(document: list, pager: bool) -> None:
     if pager and sys.stdout.isatty() and shutil.which('less', path=clean_env()['PATH']):
         # -X keeps the text on screen after less quits; -F prints a short review directly.
         # LESSSECURE disables shell escapes, editors and log files inside the pager.
@@ -140,6 +184,14 @@ def show(document: bytes, pager: bool) -> None:
     else:
         sys.stdout.write(render(document, False) + '\n')
         sys.stdout.flush()
+
+
+def export(directory: Path, document: list) -> Path:
+    """The review as plain text in the state folder, named after its digest."""
+    out = directory / f'review-{hashlib.sha256(text(document)).hexdigest()[:16]}.txt'
+    project.no_links(out)
+    out.write_bytes((render(document, False) + '\n').encode())
+    return out
 
 
 MAX_COMMITS = 100
@@ -244,31 +296,41 @@ def commit_message(item: dict, digest: str) -> str:
     return item['message'] + '\n\n' + '\n'.join(trailers) + '\n'
 
 
-def series_document(series: dict, digest: str, extra=()) -> bytes:
-    """Every commit that apply will write, each with its message as committed, its files and its diff."""
-    commits = series['commits']
-    patches = [decoded(c['patch']) for c in commits]
-    count = len(commits)
+def commit_table(commits: list, patches: list) -> str:
+    """One line per commit: number, VM commit, agent, +added -removed, files and subject, aligned."""
     table = []
     for number, (item, patch) in enumerate(zip(commits, patches), 1):
         found = rows(patch)
-        controls = ', control files' if control_paths(patch, extra) else ''
-        subject = item['message'].partition('\n')[0]
-        table.append(f'  {number}/{count}  {(item["vm"] or "uncommitted")[:11]}  {item["instance"]} ({item["agent"]})  '
-                     f'{subject}  +{sum(r[0] for r in found)} '
-                     f'-{sum(r[1] for r in found)}, {len(found)} file{"s" * (len(found) != 1)}{controls}')
-    total = decoded(series['total'])
-    parts = [(f'{count} commit{"s" * (count != 1)}, applied one by one:\n' + '\n'.join(table) + '\n'
-              f'files changed in total:\n{summary(total)}\n\n{warning(b"\n".join(patches), extra)}\n').encode()]
+        table.append([f'{number}/{len(commits)}', (item['vm'] or 'uncommitted')[:11], item['agent'],
+                      f'+{sum(r[0] for r in found)}', f'-{sum(r[1] for r in found)}', plural(len(found), 'file'),
+                      item['message'].partition('\n')[0]])
+    width = [max(len(line[i]) for line in table) for i in range(6)]
+    return ''.join(f'  {n:>{width[0]}}  {vm_commit:<{width[1]}}  {agent:<{width[2]}}  {a:>{width[3]}} {r:<{width[4]}}  '
+                   f'{files:<{width[5]}}  {subject}\n' for n, vm_commit, agent, a, r, files, subject in table)
+
+
+def series_document(series: dict, digest: str, extra=()) -> list:
+    """Every commit that apply will write, each with its message as committed and its diff; with several
+    commits, each also lists its files."""
+    commits = series['commits']
+    patches = [decoded(c['patch']) for c in commits]
+    count = len(commits)
+    parts = [('', commit_table(commits, patches).encode() + b'\n'),
+             *changes(decoded(series['total']), b'\n'.join(patches), extra)]
     for number, (item, patch) in enumerate(zip(commits, patches), 1):
-        message = ''.join('    ' + line + '\n' for line in commit_message(item, digest).rstrip('\n').split('\n'))
-        controls = control_paths(patch, extra)
-        listed = (f'control files: {", ".join(json.dumps(p, ensure_ascii=True) for p in controls)}\n'
-                  if controls else '')
-        parts.append(f'\n=== commit {number}/{count}  {item["vm"] or "uncommitted changes"}  '
-                     f'{item["instance"]} ({item["agent"]})\nmessage:\n{message}files:\n{summary(patch)}\n'
-                     f'{listed}\n'.encode() + patch)
-    return b''.join(parts)
+        message = ''.join(f'    {line}\n' if line else '\n'
+                          for line in commit_message(item, digest).rstrip('\n').split('\n'))
+        parts += [('', b'\n'), ('commit', f'=== commit {number}/{count}  {(item["vm"] or "uncommitted")[:11]}  '
+                                          f'{item["instance"]} ({item["agent"]})\n'.encode()),
+                  ('', message.encode() + b'\n')]
+        if count > 1:
+            controls = control_paths(patch, extra)
+            parts.append(('', summary(patch).encode()))
+            if controls:
+                parts.append(('alert', f'Control files: {", ".join(map(shown, controls))}\n'.encode()))
+            parts.append(('', b'\n'))
+        parts.append(('', patch))
+    return parts
 
 
 def snapshot_commits(state: dict, data: dict) -> list[dict]:
@@ -290,7 +352,7 @@ def snapshot_commits(state: dict, data: dict) -> list[dict]:
     return found
 
 
-def review_snapshot(directory: Path, state: dict, extra=(), squash: bool = False) -> bytes:
+def review_snapshot(directory: Path, state: dict, extra=(), squash: bool = False) -> list:
     data = ({'total': vm.diff(state), 'uncommitted': b'', 'commits': [], 'squashed': ''} if squash
             else exported(vm.series(state)))
     patch = data['total']
@@ -299,23 +361,24 @@ def review_snapshot(directory: Path, state: dict, extra=(), squash: bool = False
     project.no_links(out)
     out.write_bytes(patch)
     state['review'] = {'patch': out.name, 'sha256': digest}
+    title = ('title', f'localvm review {state["name"]} (snapshot)\n'.encode())
     if not patch:
-        return f'localvm review {state["name"]} (snapshot)\nno code changes.'.encode()
+        return [title, ('', b'no code changes.')]
     commits = snapshot_commits(state, data)
     series = {'start': state['source_commit'], 'tip': None, 'tree': None, 'total': encoded(patch),
               'squashed': data['squashed'], 'commits': commits}
     series_digest = save_series(directory, state, {'HEAD': series})
     # A handed-over instance starts from the same import: this review covers its predecessors' work too.
-    lineage = ''.join(f'handed over from {r["from"]} ({r["from_agent"]}): {r["files"]} '
-                      f'file{"s" * (r["files"] != 1)} carried ({directory / r["dir"] / "carried.diff"})\n'
-                      for r in state.get('handoffs', []) if r.get('carried'))
-    head = (f'localvm review {state["name"]} (snapshot)\n'
-            f'imported commit: {state["source_commit"]}\n{lineage}'
-            f'patch: {out}\n')
+    lineage = [('from', f'{r["from"]} ({r["from_agent"]}), {plural(r["files"], "file")} carried: '
+                        f'{home(directory / r["dir"] / "carried.diff")}')
+               for r in state.get('handoffs', []) if r.get('carried')]
+    head = [title, ('', fields(('imported', state['source_commit'][:12]), *lineage, ('patch', home(out))) + b'\n')]
     if commits:
-        return head.encode() + series_document(series, series_digest, extra)
-    note = f'history not kept ({data["squashed"]}): apply makes one commit\n' if data['squashed'] else ''
-    return (head + note + f'files:\n{summary(patch)}\n\n{warning(patch, extra)}\n\n').encode() + patch
+        return [*head, ('title', f'{plural(len(commits), "commit")}, applied one by one\n'.encode()),
+                *series_document(series, series_digest, extra)]
+    note = f'History not kept ({data["squashed"]}).\n' if data['squashed'] else ''
+    return [*head, ('', note.encode()), *changes(patch, patch, extra, 'Files changed, applied as one commit'),
+            ('', b'\n' + patch)]
 
 
 def message_of(repo: Path, commit: str) -> bytes:
@@ -351,42 +414,40 @@ def clone_series(repo: Path, state: dict, branch: str, tip: str, squash: bool) -
             'commits': commits}
 
 
-def review_clone(directory: Path, state: dict, extra=(), squash: bool = False) -> bytes:
+def review_clone(directory: Path, state: dict, extra=(), squash: bool = False) -> list:
     repo = Path(state['repo'])
     clone.fetch(repo, state['name'])
     work = clone.new_work(repo, state)
     # Only commits come back in clone mode; say so before the operator trusts a short review.
     uncommitted = not clone.vm_clean(state)
-    pending = ('' if not uncommitted else
-               'WARNING: the VM has uncommitted changes. They are NOT part of this review.\n'
-               'Ask the agent to commit them, then review again.\n')
+    pending = [('', b'\n'), ('alert', b'The VM has uncommitted changes: they are NOT part of this review.\n'
+                                     b'Ask the agent to commit them, then review again.\n')] if uncommitted else []
     state['review'] = {'branches': work, 'uncommitted': uncommitted}
+    title = ('title', f'localvm review {state["name"]} (clone)\n'.encode())
     if not work:
-        document = f'localvm review {state["name"]} (clone)\n{pending}no new commits to apply.'.encode()
-        state['review']['sha256'] = hashlib.sha256(document).hexdigest()
+        document = [title, *pending, ('', b'no new commits to apply.')]
+        state['review']['sha256'] = hashlib.sha256(text(document)).hexdigest()
         return document
     series = {branch: clone_series(repo, state, branch, commit, squash) for branch, commit in sorted(work.items())}
     digest = save_series(directory, state, series)
     # A handed-over instance reviews its predecessors' commits too; each commit names its instance.
-    lineage = ''.join(f'handed over from {r["from"]} ({r["from_agent"]}) at {r["head"]}\n'
-                      for r in state.get('handoffs', []) if r.get('carried'))
-    parts = [f'localvm review {state["name"]} (clone)\n{pending}'
-             f'base: {state["branch"]} at {state["base"]}\n{lineage}'
-             f'branches with new commits: {", ".join(work) or "none"}\n'.encode()]
+    lineage = [('from', f'{r["from"]} ({r["from_agent"]}) at {r["head"][:12]}')
+               for r in state.get('handoffs', []) if r.get('carried')]
+    document = [title, ('', fields(('base', f'{state["branch"]} at {state["base"][:12]}'), *lineage)), *pending]
     for branch, commit in sorted(work.items()):
         item = series[branch]
-        parts.append(f'\n=== branch {branch} at {commit}, from {item["start"]}\n'.encode())
+        what = (f'{plural(len(item["commits"]), "commit")} on {item["start"][:12]}, applied one by one'
+                if item['commits'] else f'commits on {item["start"][:12]}, applied as one commit')
+        document += [('', b'\n'), ('title', f'Branch {shown(branch)}: {what}\n'.encode())]
         if item['commits']:
-            parts.append(series_document(item, digest, extra))
+            document += series_document(item, digest, extra)
             continue
-        changes = decoded(item['total'])
-        note = (f'history not kept ({item["squashed"]}): apply makes one commit\n' if item['squashed']
-                else 'apply makes one commit\n')
-        parts.append(b'commits:\n' + clone.log(repo, state, commit) + note.encode()
-                     + (f'files:\n{summary(changes)}\n\n{warning(changes, extra)}\n\n'.encode() + changes
-                        if changes else b'no file changes in this branch.\n'))
-    document = b''.join(parts)
-    state['review']['sha256'] = hashlib.sha256(document).hexdigest()
+        changed = decoded(item['total'])
+        note = f'History not kept ({item["squashed"]}).\n' if item['squashed'] else ''
+        document.append(('', note.encode() + clone.log(repo, state, commit) + b'\n'))
+        document += ([*changes(changed, changed, extra), ('', b'\n' + changed)] if changed
+                     else [('', b'No file changes in this branch.\n')])
+    state['review']['sha256'] = hashlib.sha256(text(document)).hexdigest()
     return document
 
 

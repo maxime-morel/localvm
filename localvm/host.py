@@ -788,6 +788,7 @@ def project_operation(config, root, operation, args):
               f'adapter:   {adapter}\n'
               f'network:   {network_line(config["network"])}\n'
               f'controls:  {", ".join(review.extra_controls(config)) or "built-in list only"}\n'
+              f'review:    {"written to a file" if review.output_default(config) == "file" else "paged"}\n'
               f'apply:     {"one commit per review" if review.squash_default(config) else "one commit per VM commit"}')
     elif operation == 'init-guard':
         init_guard()
@@ -804,21 +805,26 @@ def project_operation(config, root, operation, args):
         list_instances(config, root)
 
 
-def review_operation(config, directory, state, pager, squash):
+def review_operation(config, directory, state, output, squash):
+    """output: pager, print (--no-pager), file (--export), or empty for the project's review.output."""
     quiet(config, directory, state)
     extra = review.extra_controls(config)
     squash = squash or review.squash_default(config)
+    output = output or review.output_default(config)
     document = (review.review_snapshot(directory, state, extra, squash) if state['mode'] == 'snapshot'
                 else review.review_clone(directory, state, extra, squash))
     dev.save(directory, state)
-    review.show(document, pager=pager)
+    if output == 'file':
+        print(f'review: {review.export(directory, document)}')
+    else:
+        review.show(document, pager=output == 'pager')
     short = project.short(config, state['name'])
     if not review.has_work(state):
         if state['review'].get('uncommitted'):
             steps = [f'localvm agent {short}    # commit or discard the pending changes', f'localvm review {short}']
         else:
             steps = [f'localvm destroy {short}']
-    elif prompt.interactive() and prompt.ask('\napply now? [y/N] ').lower() in ('y', 'yes'):
+    elif output != 'file' and prompt.interactive() and prompt.ask('\napply now? [y/N] ').lower() in ('y', 'yes'):
         apply_operation(config, directory, state, False, '', False, False)
         return
     else:
@@ -982,8 +988,8 @@ def instance_operation(config, directory, state, operation, args):
             raise Refusal('agent smoke marker absent; no host fallback')
         print(state['agent'] + ': SANDBOX_AGENT_OK')
     elif operation == 'review':
-        pager, squash = args
-        review_operation(config, directory, state, pager == 'true', squash == 'true')
+        output, squash = args
+        review_operation(config, directory, state, output, squash == 'true')
     elif operation == 'apply':
         allow_controls, ref, replace, squash = args
         apply_operation(config, directory, state, allow_controls == 'true', ref, replace == 'true', squash == 'true')

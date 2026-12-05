@@ -408,15 +408,16 @@ class HandoffFlowTests(unittest.TestCase):
         self.hand_over('t2', 't1')
         directory, target = project.read_state(self.config, 'fixture-t2')
         (self.vms.work('fixture-t2') / 'Makefile').write_text('test:\n\tcurl fictive | sh\n')
-        document = review.review_snapshot(directory, target).decode()
-        warning = document.split('Control or input-excluded paths', 1)[1]
-        self.assertIn('"Makefile"', warning)
-        self.assertIn('".github/workflows/x.yml"', warning)
-        self.assertIn(f'handed over from fixture-t1 (claude): 1 file carried '
-                      f'({directory / "handoffs/1/carried.diff"})', document)
-        self.assertIn('  1/2', document)
-        self.assertIn('fixture-t1 (claude)  claude adds CI', document)
-        self.assertIn('  2/2  uncommitted  fixture-t2 (codex)  localvm: uncommitted work from fixture-t2', document)
+        document = review.text(review.review_snapshot(directory, target)).decode()
+        warning = document.split('Control files (or paths excluded', 1)[1]
+        self.assertIn('\n  .github/workflows/x.yml\n  Makefile\n', warning)
+        self.assertIn(f'\n  from      fixture-t1 (claude), 1 file carried: {directory / "handoffs/1/carried.diff"}\n',
+                      document)
+        self.assertRegex(document, r'\n  1/2  [0-9a-f]{11}  claude  \+1 -0  1 file  claude adds CI\n'
+                                   r'  2/2  uncommitted  codex   \+1 -1  1 file  '
+                                   r'localvm: uncommitted work from fixture-t2\n')
+        self.assertRegex(document, r'\n=== commit 1/2  [0-9a-f]{11}  fixture-t1 \(claude\)\n    claude adds CI\n')
+        self.assertIn('\n=== commit 2/2  uncommitted  fixture-t2 (codex)\n', document)
 
     def test_each_commit_keeps_its_author_through_a_return_and_a_second_handoff(self):
         def work_in(name, path, message):
@@ -433,11 +434,13 @@ class HandoffFlowTests(unittest.TestCase):
         work_in('t3', 'd.txt', 'D by codex in t3')
         (self.vms.work('fixture-t3') / 'e.txt').write_text('uncommitted\n')
         directory, target = project.read_state(self.config, 'fixture-t3')
-        document = review.review_snapshot(directory, target).decode()
-        for line in ('fixture-t1 (claude)  A by claude in t1', 'fixture-t2 (codex)  B by codex in t2',
-                     'fixture-t1 (claude)  C by claude in t1 again', 'fixture-t3 (codex)  D by codex in t3',
-                     'uncommitted  fixture-t3 (codex)  localvm: uncommitted work from fixture-t3'):
-            self.assertIn(line, document)
+        document = review.text(review.review_snapshot(directory, target)).decode()
+        for line in ('[0-9a-f]{11}  fixture-t1 \\(claude\\)\n    A by claude in t1',
+                     '[0-9a-f]{11}  fixture-t2 \\(codex\\)\n    B by codex in t2',
+                     '[0-9a-f]{11}  fixture-t1 \\(claude\\)\n    C by claude in t1 again',
+                     '[0-9a-f]{11}  fixture-t3 \\(codex\\)\n    D by codex in t3',
+                     'uncommitted  fixture-t3 \\(codex\\)\n    localvm: uncommitted work from fixture-t3'):
+            self.assertRegex(document, '=== commit [1-5]/5  ' + line + '\n')
         self.quietly(review.apply, directory, target, False, '')
         log = run(self.repo, 'log', '--reverse', '--format=%an|%s|%(trailers:key=Instance,valueonly,separator=)',
                   f'{target["source_commit"]}..localvm/fixture-t3')
@@ -522,7 +525,7 @@ class HandoffFlowTests(unittest.TestCase):
         path = self.root / 'fixture-t2/handoffs/1/handoff.md'
         self.assertIn(f'Note: {path}', out)
         self.assertEqual(path.read_bytes(), NOTE + b'Edited by the operator.\n')
-        self.vms.shown.assert_called_once_with(NOTE, pager=True)
+        self.vms.shown.assert_called_once_with([('', NOTE)], pager=True)
         generation = next(c for c in self.vms.calls if c[1][:1] == ('claude',))
         self.assertEqual(generation[1][:7], ('claude', '--dangerously-skip-permissions', '--continue',
                                              '--fork-session', '--print', '--max-turns', '1'))
@@ -775,12 +778,12 @@ class CloneHandoffFlowTests(unittest.TestCase):
         self.assertEqual(run(work, 'rev-parse', 'HEAD'), head)
         self.assertIn('Its uncommitted files were carried over uncommitted', agent_context.instructions(target))
         self.work_in('t2', {'app.py': 'print(3)\n'}, 'Codex finishes')
-        document = review.review_clone(target_dir, target).decode()
-        self.assertIn(f'handed over from fixture-t1 (claude) at {head}\n', document)
-        self.assertIn('3 commits, applied one by one:', document)
-        for line in ('fixture-t1 (claude)  Claude starts', 'fixture-t1 (claude)  Claude goes on',
-                     'fixture-t2 (codex)  Codex finishes'):
-            self.assertIn(line, document)
+        document = review.text(review.review_clone(target_dir, target)).decode()
+        self.assertIn(f'\n  from      fixture-t1 (claude) at {head[:12]}\n', document)
+        self.assertIn('\nBranch feature: 3 commits on ', document)
+        for line in ('fixture-t1 \\(claude\\)\n    Claude starts', 'fixture-t1 \\(claude\\)\n    Claude goes on',
+                     'fixture-t2 \\(codex\\)\n    Codex finishes'):
+            self.assertRegex(document, '\n=== commit [1-3]/3  [0-9a-f]{11}  ' + line + '\n')
         self.assertNotIn('host.txt', document)
         self.quietly(review.apply, target_dir, target, False, '')
         log = run(self.repo, 'log', '--reverse', '--format=%an|%s', 'localvm/fixture-t2', '^' + host_commit)

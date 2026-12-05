@@ -7,20 +7,57 @@ Back to the [README](../README.md#commands).
 `review [NAME]` takes a fresh snapshot of the VM's work and shows **each commit that `apply` will
 write**, in this order:
 
-1. a table of the commits: instance, agent, subject, size, control files;
-2. the files changed in total;
-3. the control-file warning for every commit;
-4. each commit with its message exactly as it will be committed, its files and its diff.
+1. a header: the imported commit and the saved patch (snapshot), or the base (clone), and the
+   instances that handed work over;
+2. a table of the commits: number, VM commit, agent, lines added and removed, files, subject;
+3. the files changed in total;
+4. the control files found in any commit, or one line when there are none;
+5. each commit with its message exactly as it will be committed, its files (when there are several
+   commits) and its diff.
+
+```text
+localvm review my-app-t1 (snapshot)
+  imported  7f7cd276d3fa
+  patch     ~/.local/state/localvm/my-app/my-app-t1/changes-cf6331051c4b07a8.patch
+
+1 commit, applied one by one
+  1/1  0022ed82690  codex  +25 -2  3 files  Move report run actions below the lifecycle banner
+
+Files changed
+   +6  -1  docs/state.md
+   +1  -1  app/ui.py
+  +18  -0  tests/test_ui.py
+
+Control files: none detected (not a safety guarantee).
+Untrusted changes from the VM: read every line before localvm apply.
+
+=== commit 1/1  0022ed82690  my-app-t1 (codex)
+    Move report run actions below the lifecycle banner
+...
+```
 
 A commit can add a file that a later commit removes: the total diff hides it, the history would keep
-it, so each commit is shown and checked. In `less`, `/===` jumps from commit to commit.
+it, so each commit is shown and checked. In `less`, `/===` jumps from commit to commit. Clone mode
+has one such section per VM branch, under `Branch <name>: ...`.
+
+A path is shown as is, or quoted with JSON escapes when it holds anything else than printable ASCII.
+On a terminal, titles are bold, `=== commit` lines colored and control files red; text from the VM
+only gets diff colors, so it can never pass for one of these lines.
+
+### On screen or in a file
 
 The review is shown in `less -R -X -F`: the text stays on screen, and a short review is printed
 directly. `--no-pager`, or the absence of a terminal, prints plain text. Every terminal control
 coming from the VM is escaped before display, and `less` runs with `LESSSECURE=1`.
 
-What `apply` will use is saved with its digest. On a terminal, `review` then asks `apply now? [y/N]`
-and runs the same `apply`, control-file question included, under the same lock.
+`--export` writes the same plain text to `review-<digest>.txt` in the instance's state folder (mode
+0600), prints its path and asks nothing: read it in your editor, then run `localvm apply`.
+`"review": {"output": "file"}` in the project configuration makes it the default; `--no-pager` then
+prints instead. `--no-pager` and `--export` together are refused. The file is only for reading:
+`apply` uses the review saved by `review`, never this file.
+
+What `apply` will use is saved with its digest. On a terminal, `review` without `--export` then asks
+`apply now? [y/N]` and runs the same `apply`, control-file question included, under the same lock.
 
 ### What is reviewed
 

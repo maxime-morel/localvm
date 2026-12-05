@@ -205,13 +205,15 @@ def load(config: Path) -> dict:
             raise Refusal('only official named agent kits are permitted')
     data['network'] = network(data['network'])
     if 'review' in data:
-        keys(data['review'], (), ('control_paths', 'squash'))
+        keys(data['review'], (), ('control_paths', 'squash', 'output'))
         if not data['review']:
-            raise Refusal('review must set control_paths, squash or both')
+            raise Refusal('review must set control_paths, squash or output')
         if 'control_paths' in data['review']:
             control_paths(data['review']['control_paths'])
         if type(data['review'].get('squash', False)) is not bool:
             raise Refusal('review.squash must be a boolean')
+        if data['review'].get('output', 'pager') not in ('pager', 'file'):
+            raise Refusal('review.output must be "pager" or "file"')
     if 'adapter' in data:
         adapter_commands(data['adapter'])
     data['config'] = str(config)

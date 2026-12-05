@@ -120,6 +120,7 @@ installing, `~/src/localvm/bin/localvm …` works the same.
 | `localvm serve` | Start the app, check it, print its address |
 | [`localvm review`](docs/review-and-apply.md) | Show each commit `apply` will write, then offer to apply |
 | `localvm review --squash` | Show only the total diff; `apply` makes one commit |
+| `localvm review --export` | Write the review to a file instead of showing it |
 | [`localvm apply`](docs/review-and-apply.md#apply) | Create `localvm/<name>` from the last review; your tree is untouched |
 | [`localvm handoff codex --from t1`](docs/handoff.md) | Continue t1's work in a new instance with the other agent |
 | [`localvm copy vm:data/runs/a ../exports/`](docs/copy.md) | Copy runtime data out of (or into) the VM |

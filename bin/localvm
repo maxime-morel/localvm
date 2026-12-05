@@ -59,7 +59,7 @@ the project's only active instance:
   handoff [TARGET] [AGENT] --from SOURCE
                         [--note none|generate] [--send] [--model M] [--effort E] [--port PORT]
                         [--committed-only]
-  review [NAME]         [--no-pager] [--squash]
+  review [NAME]         [--no-pager | --export] [--squash]
   apply [NAME]          [--allow-control-files] [--ref BRANCH] [--replace] [--squash]
   destroy [NAME]        [--confirm NAME] [--force]
   status [NAME]         [--json]
@@ -232,13 +232,16 @@ Example: localvm handoff codex --from t1
 HELP
         ;;
         review) cat <<'HELP'
-localvm review [NAME] [--no-pager] [--squash]
+localvm review [NAME] [--no-pager | --export] [--squash]
 
 Take a fresh copy of the VM's work and show it: each commit with its message
 and diff, the files, the control-file warning, in less, or as plain text. On a
 terminal it then asks whether to apply it.
 
   --no-pager   print the review instead of paging it
+  --export     write the review as plain text to a file in the state folder,
+               print its path and ask nothing (the default when the project
+               sets "review": {"output": "file"})
   --squash     show only the total diff; apply then makes one commit
                (the default when the project sets "review": {"squash": true})
 
@@ -446,7 +449,7 @@ _localvm() {
             if ! $provider_selected; then words="codex claude $words"; fi;;
         prepare) words='--agent --commit --port --committed-only';;
         status) words='--json';;
-        review) words='--no-pager --squash';;
+        review) words='--no-pager --export --squash';;
         apply) words='--allow-control-files --ref --replace --squash';;
         destroy) words='--confirm --force';;
         completion) words='bash';;
@@ -513,7 +516,7 @@ main() {
         [prepare]='--agent --commit --port --committed-only'
         [agent]='--agent --commit --port --committed-only --prompt --resume --model --effort --text-terminal --fullscreen'
         [handoff]='--from --agent --note --send --model --effort --port --committed-only'
-        [review]='--no-pager --squash' [apply]='--allow-control-files --ref --replace --squash'
+        [review]='--no-pager --export --squash' [apply]='--allow-control-files --ref --replace --squash'
         [destroy]='--confirm --force')
     declare -A options=()
     while [[ $# -gt 0 ]]; do
@@ -537,14 +540,15 @@ main() {
             || fail "unexpected argument for $action: $option; see localvm help $action"
         [[ -z ${options[$option]+set} ]] || fail "duplicate $option"
         case "$option" in
-            --committed-only|--text-terminal|--fullscreen|--resume|--send|--no-pager|--squash|--allow-control-files\
-            |--replace|--json|--names|--path|--force)
+            --committed-only|--text-terminal|--fullscreen|--resume|--send|--no-pager|--export|--squash\
+            |--allow-control-files|--replace|--json|--names|--path|--force)
                 options[$option]=true; shift;;
             *) [[ $# -ge 2 ]] || fail "$option needs a value"; options[$option]=$2; shift 2;;
         esac
     done
     [[ -z $positional_agent || -z ${options[--agent]+set} ]] || fail 'use AGENT or --agent, not both'
     [[ -z $config_edit || -z ${options[--path]:-} ]] || fail 'use config edit or config --path, not both'
+    [[ -z ${options[--no-pager]:-} || -z ${options[--export]:-} ]] || fail 'use --no-pager or --export, not both'
     agent=${options[--agent]:-$positional_agent}
     commit=${options[--commit]:-HEAD}
     port=${options[--port]:-}
@@ -782,7 +786,10 @@ main() {
         review)
             helper quiet
             helper envelope
-            helper review "$([[ -n ${options[--no-pager]:-} ]] && echo false || echo true)" "${options[--squash]:-false}";;
+            output=
+            if [[ -n ${options[--no-pager]:-} ]]; then output='print'; fi
+            if [[ -n ${options[--export]:-} ]]; then output='file'; fi
+            helper review "$output" "${options[--squash]:-false}";;
         apply) helper apply "${options[--allow-control-files]:-false}" "${options[--ref]:-}" "${options[--replace]:-false}" \
             "${options[--squash]:-false}";;
         shell)

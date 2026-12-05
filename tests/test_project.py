@@ -202,8 +202,12 @@ class ConfigTests(unittest.TestCase):
         self.path.write_text(json.dumps({**self.data, 'review': {'squash': True}}))
         self.assertTrue(review.squash_default(project.load(self.path)))
         self.assertIn('apply:     one commit per review', self.cli('config').stdout)
+        self.assertIn('review:    paged\n', self.cli('config').stdout)
+        self.path.write_text(json.dumps({**self.data, 'review': {'output': 'file'}}))
+        self.assertEqual(review.output_default(project.load(self.path)), 'file')
+        self.assertIn('review:    written to a file', self.cli('config').stdout)
         for value in ({}, [], {'control_paths': [], 'allow': ['AGENTS.md']}, {'allowed_paths': []},
-                      {'squash': 'yes'}, {'squash': 1}):
+                      {'squash': 'yes'}, {'squash': 1}, {'output': 'less'}, {'output': ['file']}, {'output': None}):
             with self.subTest(review=value):
                 self.path.write_text(json.dumps({**self.data, 'review': value}))
                 with self.assertRaises(Refusal):

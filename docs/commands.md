@@ -23,7 +23,7 @@ the project's only active instance:
   handoff [TARGET] [AGENT] --from SOURCE
                         [--note none|generate] [--send] [--model M] [--effort E] [--port PORT]
                         [--committed-only]
-  review [NAME]         [--no-pager] [--squash]
+  review [NAME]         [--no-pager | --export] [--squash]
   apply [NAME]          [--allow-control-files] [--ref BRANCH] [--replace] [--squash]
   destroy [NAME]        [--confirm NAME] [--force]
   status [NAME]         [--json]
