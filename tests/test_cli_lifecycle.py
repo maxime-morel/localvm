@@ -477,6 +477,14 @@ class BashLifecycleTests(unittest.TestCase):
         self.assertEqual(code, 0, stderr)
         self.assertEqual(calls[6], ['delete-guard', ''])
 
+    def test_forced_destroy_skips_the_start_and_the_work_check(self):
+        expected = ['context', 'resolve', 'fields', 'vm-exists', 'force-guard', 'transport', 'removed']
+        result, calls = self.execute('destroy', 'test', '--force', '--confirm', 'test')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([c[0] for c in calls], expected)
+        self.assertEqual(calls[4:6], [['force-guard', 'test'], ['transport', 'rm', '--force', 'demo-test']])
+        self.assert_stops_at_each_guard('destroy', ['test', '--force', '--confirm', 'test'], expected, expected[3:-1])
+
     def test_an_instance_without_a_vm_is_only_marked_removed(self):
         expected = ['context', 'resolve', 'fields', 'vm-exists', 'delete-guard', 'removed']
         result, calls = self.execute('destroy', 'test', '--confirm', 'test', phase='prepared', vm_id='', novm=True)
@@ -658,7 +666,7 @@ class BashLifecycleTests(unittest.TestCase):
         out = subprocess.run(['/bin/bash', '-c', probe], capture_output=True, text=True, env=env,
                              cwd=self.root).stdout.splitlines()
         self.assertEqual(out[0], 't1 t2')
-        self.assertEqual(out[1].split(), ['t1', 't2', '--confirm'])
+        self.assertEqual(out[1].split(), ['t1', 't2', '--confirm', '--force'])
         self.assertEqual(out[2], '--no-pager --squash')
         self.assertEqual(out[3], 't1 t2')
         self.assertEqual(out[4], '--names')

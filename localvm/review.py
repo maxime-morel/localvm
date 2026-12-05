@@ -636,13 +636,14 @@ def contains(repo: Path, ancestor: str, commit: str) -> bool:
     return True
 
 
-def tidy(state: dict) -> list[str]:
+def tidy(state: dict, sources=()) -> list[str]:
     """After destroy: delete the refs this instance left in the repository once nothing is lost.
 
     localvm/<name> goes once another local branch contains it: a detached HEAD does not keep a commit
     alive. refs/sandboxes/<name>/* (fetched by sbx, kept by sbx rm) go once a local branch contains
     their commit, or once the commits they hold were applied, as new commits, on a branch that was then
-    merged. Each deletion names the expected old value, so a ref that moved meanwhile is kept."""
+    merged; once it is merged, the refs of the sources that handed work over to it get the same test.
+    Each deletion names the expected old value, so a ref that moved meanwhile is kept."""
     repo, name = Path(state['repo']), state['name']
     lines = []
     target = f'localvm/{name}'
@@ -662,15 +663,20 @@ def tidy(state: dict) -> list[str]:
             lines.append(f'kept branch {target}: no other local branch contains it; '
                          f'git merge {target}, then git branch -d {target}')
     applied_tip = (state.get('applied') or {}).get('commit', '') if merged and state['mode'] == 'clone' else ''
-    listing = git(repo, 'for-each-ref', '--format=%(objectname) %(refname)', f'refs/sandboxes/{name}/').decode()
-    # Not splitlines(): ref names may contain U+2028 or U+0085, never a newline.
-    for line in filter(None, listing.split('\n')):
-        commit, ref = line.split(' ', 1)
-        if (git(repo, 'for-each-ref', '--contains', commit, '--count=1', 'refs/heads/')
-                or (applied_tip and contains(repo, commit, applied_tip))):
-            git(repo, 'update-ref', '-d', ref, commit)
-        else:
-            lines.append(f'kept {ref}: no local branch contains it; git branch NAME {ref}')
-    if listing and not any(line.startswith('kept refs/') for line in lines):
-        lines.append(f'deleted refs/sandboxes/{name}/: every commit is on a local branch or was applied and merged')
+    for owner in [name, *(sources if merged else [])]:
+        prefix = f'refs/sandboxes/{owner}/'
+        listing = git(repo, 'for-each-ref', '--format=%(objectname) %(refname)', prefix).decode()
+        kept = False
+        # Not splitlines(): ref names may contain U+2028 or U+0085, never a newline.
+        for line in filter(None, listing.split('\n')):
+            commit, ref = line.split(' ', 1)
+            if (git(repo, 'for-each-ref', '--contains', commit, '--count=1', 'refs/heads/')
+                    or (applied_tip and contains(repo, commit, applied_tip))):
+                git(repo, 'update-ref', '-d', ref, commit)
+            else:
+                kept = True
+                lines.append(f'kept {ref}: no local branch contains it; git branch NAME {ref} to keep it, '
+                             f'or git update-ref -d {ref}')
+        if listing and not kept:
+            lines.append(f'deleted {prefix}: every commit is on a local branch or was applied and merged')
     return lines

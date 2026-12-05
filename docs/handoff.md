@@ -82,6 +82,9 @@ The source may then be destroyed without its own review, as long as its work is 
 was carried ([details](review-and-apply.md#destroy)). `status` and `list` show the link on both
 sides.
 
+A handoff carries the source's work whether or not it was applied. When it was, `handoff` says so:
+that work shows again in the target's review, and in the branch that `apply` creates for the target.
+
 ## Clone mode
 
 localvm fetches the source's branch through its `sandbox-<name>` remote, as `review` does, then the

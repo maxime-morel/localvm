@@ -366,6 +366,15 @@ class HandoffFlowTests(unittest.TestCase):
             host.instance_operation(self.config, directory, state, 'ready', [])
         return out + carried
 
+    def test_work_already_applied_is_announced_as_coming_back_in_the_target_review(self):
+        source = self.ready('t1')
+        (self.vms.work('fixture-t1') / 'app.py').write_text('print(2)\n')
+        self.assertNotIn('already applied', self.hand_over('t2', 't1'))
+        source.update(review={'sha256': 'f' * 64}, applied={'branch': 'localvm/fixture-t1', 'commit': 'f' * 64})
+        dev.save(self.root / 'fixture-t1', source)
+        self.assertIn('note: the work of t1 already applied on localvm/fixture-t1 shows again in the review of t3',
+                      self.hand_over('t3', 't1'))
+
     def test_a_new_target_carries_the_work_and_records_its_lineage(self):
         self.ready('t1')
         work = self.vms.work('fixture-t1')
@@ -839,7 +848,7 @@ class CloneHandoffFlowTests(unittest.TestCase):
         self.hand_over('t2', 't1')
         self.assertIn('t1: its work was handed over to t2; review t2 instead.', self.destroy('t1'))
         (source / 'todo.txt').write_text('changed after the handoff\n')
-        with self.assertRaisesRegex(Refusal, 'uncommitted changes, lost on destroy'):
+        with self.assertRaisesRegex(Refusal, 'uncommitted changes; ask the agent to commit them'):
             self.destroy('t1')
         (source / 'todo.txt').unlink()
         self.assertIn('handed over to t2', self.destroy('t1'))

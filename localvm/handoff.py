@@ -213,6 +213,9 @@ def read(config, directory, state, source_dir, source, new: bool) -> dict:
         print(f'Hand over {source_short} ({source["agent"]}) {back}to {short} ({state["agent"]}).')
     if info.get('sessions'):
         print(f"{source_short}'s session is open: its work is carried over as it is now.")
+    if review.applied(source):
+        print(f'note: the work of {source_short} already applied on {source["applied"]["branch"]} '
+              f'shows again in the review of {short}')
     folder = directory / 'handoffs' / str(number)
     extra = {}
     with staging(source) as remote:

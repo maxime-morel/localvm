@@ -25,7 +25,7 @@ the project's only active instance:
                         [--committed-only]
   review [NAME]         [--no-pager] [--squash]
   apply [NAME]          [--allow-control-files] [--ref BRANCH] [--replace] [--squash]
-  destroy [NAME]        [--confirm NAME]
+  destroy [NAME]        [--confirm NAME] [--force]
   status [NAME]         [--json]
   shell [NAME]
   stop [NAME]
@@ -61,8 +61,8 @@ Without NAME, a command acts on the project's only active instance (not destroye
 name one: short (`t1`) or full (`localvm-demo-t1`). Names are never reused, so the next
 `localvm agent claude` after a destroy prepares `t2`. Every lifecycle command ends with `next:` and
 what to run, one command per line, ready to copy; `or:` gives an alternative, and `#` an
-explanation. `localvm list` shows this project's instances with their phase, agent, mode, port and
-VM state.
+explanation. `localvm list` shows this project's active instances with their phase, agent, mode,
+port and VM state.
 
 ## The instance lock
 

@@ -33,6 +33,15 @@ on a graphical clipboard client inside the VM. A manual in-app clipboard action 
 no clipboard backend is available; a `Broken pipe` message there does not imply that Git work was
 lost. See also the [Codex terminal options](commands.md#codex-terminal-options).
 
+## A VM that no longer passes the checks
+
+Before using a VM, localvm checks it against what it created: resources, mounts, MCP, network rules.
+A VM that fails these checks cannot be reviewed or destroyed normally, for example one created
+before an sbx update and never started by the new daemon (`sbx inspect` then omits
+`mcp_servers`). If its work does not matter, `localvm destroy <name> --force` deletes it without
+starting it or reading its work. Otherwise, export the work by hand first, as for an
+[interrupted creation](#recovering-an-interrupted-creation).
+
 ## Recovering an interrupted creation
 
 `create` writes the phase `creating` to `state.json` just before asking sbx for the VM. If sbx exits

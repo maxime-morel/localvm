@@ -123,7 +123,7 @@ installing, `~/src/localvm/bin/localvm …` works the same.
 | [`localvm apply`](docs/review-and-apply.md#apply) | Create `localvm/<name>` from the last review; your tree is untouched |
 | [`localvm handoff codex --from t1`](docs/handoff.md) | Continue t1's work in a new instance with the other agent |
 | [`localvm copy vm:data/runs/a ../exports/`](docs/copy.md) | Copy runtime data out of (or into) the VM |
-| [`localvm destroy`](docs/review-and-apply.md#destroy) | Delete the VM once its work is reviewed |
+| [`localvm destroy`](docs/review-and-apply.md#destroy) | Delete the VM once its work is applied |
 | `localvm list` · `status` | This project's instances, and where one stands |
 
 Without a name, a command acts on the project's only active instance; with several, name one, short
@@ -158,7 +158,8 @@ Compose web application and its runtime data: [examples/compose-web-app.md](exam
 - [Hand over to another agent](docs/handoff.md): continue the work with Codex after Claude, or back
 - [Copy runtime data](docs/copy.md): data the snapshot leaves out, exports before `destroy`
 - [Project configuration](docs/configuration.md) and [network profiles](docs/network.md)
-- [Troubleshooting](docs/troubleshooting.md): updating sbx, Codex clipboard, an interrupted `create`
+- [Troubleshooting](docs/troubleshooting.md): updating sbx, Codex clipboard, a VM that fails its
+  checks, an interrupted `create`
 
 ## Tests
 

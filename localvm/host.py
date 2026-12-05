@@ -69,8 +69,8 @@ def expected_create(state):
 def transport_arguments(state, args):
     """Bind even private transport calls to this exact instance and fixed options."""
     instance = state['name']
-    if args not in (expected_create(state), ['run', '-d', '--name', instance],
-                    ['stop', instance], ['rm', '--force', instance]):
+    if (args not in (['run', '-d', '--name', instance], ['stop', instance], ['rm', '--force', instance])
+            and args != expected_create(state)):
         raise Refusal('transport arguments differ from this project instance/envelope')
 
 
@@ -187,7 +187,7 @@ def resolve(config, root, action, value, agent, prepare_given):
     state_file = directory / 'state.json'
     project.no_links(state_file)
     exists = state_file.exists()
-    if exists and action != 'status' and json.loads(state_file.read_text()).get('phase') == 'removed':
+    if exists and json.loads(state_file.read_text()).get('phase') == 'removed':
         raise Refusal(f'{short} was destroyed, and names are never reused; '
                       'start a new one with: localvm agent codex (or claude)')
     if action == 'agent' and exists and prepare_given:
@@ -423,10 +423,11 @@ def delete_guard(config, directory, state, confirmation):
         if current and not (reviewed and current == review.reviewed_patch(directory, state)):
             successor = handoff.successor(directory.parent, state['name'], current)
             if not successor and not reviewed:
-                raise Refusal(f'the VM has unreviewed file changes; run localvm review {short}, then destroy')
+                raise Refusal(f'the VM has unreviewed file changes; run localvm review {short}, '
+                              f'or localvm destroy {short} --force to lose them')
             if not successor:
-                raise Refusal(f'the VM changed since the last review; run localvm review {short} again '
-                              '(runtime data is never exported)')
+                raise Refusal(f'the VM changed since the last review; run localvm review {short} again, '
+                              f'or localvm destroy {short} --force to lose the changes')
             target = project.short(config, successor)
             print(f'{short}: its work was handed over to {target}; review {target} instead.')
     else:
@@ -435,26 +436,52 @@ def delete_guard(config, directory, state, confirmation):
         current = clone.new_work(repo, state)
         head = clone.vm_head(state)
         if head not in clone.branches(repo, state['name']).values():
-            raise Refusal('the VM HEAD is not a fetched branch tip (detached?); its commits would be lost')
+            raise Refusal('the VM HEAD is not a fetched branch tip (detached?); check out a branch in '
+                          f'localvm shell {short}, or localvm destroy {short} --force to lose its commits')
         clean = clone.vm_clean(state)
         unreviewed = current and (not reviewed or current != reviewed['branches'])
         if not clean or unreviewed:
             successor = handoff.clone_successor(directory.parent, state, current, head, clean)
         if not successor and not clean:
-            raise Refusal('the VM has uncommitted changes, lost on destroy; ask the agent to commit them and '
-                          f'run localvm review {short} again, or discard them in localvm shell {short}')
+            raise Refusal('the VM has uncommitted changes; ask the agent to commit them and run localvm '
+                          f'review {short} again, discard them in localvm shell {short}, '
+                          f'or localvm destroy {short} --force to lose them')
         if not successor and unreviewed:
-            raise Refusal(f'the VM has commits you have not reviewed; run localvm review {short} again')
+            raise Refusal(f'the VM has commits you have not reviewed; run localvm review {short} again, '
+                          f'or localvm destroy {short} --force to lose them')
         if successor:
             target = project.short(config, successor)
             print(f'{short}: its work was handed over to {target}; review {target} instead.')
     if not current and not successor:
         print(f'{short}: no code changes; review not required.')
     elif not successor and not review.applied(state):
-        kept = (f'the reviewed patch stays in {directory / reviewed["patch"]}' if state['mode'] == 'snapshot'
-                else f'its commits stay in refs/sandboxes/{state["name"]}/')
-        print(f'note: the last review was not applied; {kept}')
+        raise Refusal(f'the last review of {short} was not applied; run localvm apply {short}, '
+                      f'or localvm destroy {short} --force to lose its work')
     confirm_delete(state['name'], short, confirmation)
+
+
+def force_guard(config, directory, state, confirmation):
+    """destroy --force: no start and no check of the work, but still only this VM, never during a session."""
+    short = project.short(config, state['name'])
+    idle(directory, state)
+    print(f'the commits not fetched and the uncommitted files of {short} are lost' if state['mode'] == 'clone'
+          else f'the unreviewed or unapplied work of {short} is lost')
+    confirm_delete(state['name'], short, confirmation)
+
+
+def remove(directory, state):
+    """Keep only what names and handoff exemptions need: the folder name and a minimal state."""
+    minimal = {'schema': 1, 'name': state['name'], 'phase': 'removed', 'agent': state['agent']}
+    if 'handoffs' in state:
+        minimal['handoffs'] = state['handoffs']
+    dev.save(directory, minimal)
+    for entry in directory.iterdir():
+        if entry.name == 'state.json':
+            continue
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
 
 
 def handoff_line(config, state, targets) -> str:
@@ -486,9 +513,7 @@ def status_lines(config, state, info, targets=()) -> list[str]:
         review_line = f'applied as branch {state["applied"]["branch"]}'
     else:
         review_line = 'not applied'
-    if phase == 'removed':
-        steps = [f'localvm agent {state["agent"]}    # a new instance']
-    elif vm_line.startswith('absent'):
+    if vm_line.startswith('absent'):
         steps = [f'localvm destroy {short}    # the VM is gone; this marks it removed']
     elif phase == 'prepared':
         steps = [f'localvm agent {short}']
@@ -515,9 +540,7 @@ def status_lines(config, state, info, targets=()) -> list[str]:
 
 
 def status(config, directory, state, as_json):
-    if state['phase'] == 'removed':
-        info = {'state': 'removed'}
-    elif state.get('id'):
+    if state.get('id'):
         try:
             info = dev.owned(directory, state)
         except Refusal:
@@ -540,18 +563,15 @@ def status(config, directory, state, as_json):
 
 
 def list_instances(config, root):
-    states = list(project.saved_states(root))
+    states = [state for _, state in project.saved_states(root) if state.get('phase') != 'removed']
     if not states:
         print('no instances; start one with: localvm agent codex (or claude)')
         return
-    # Only live instances need sbx: a project with nothing but removed ones lists without it.
-    vms = dev.listing() if any(s.get('phase') != 'removed' for _, s in states) else {}
+    vms = dev.listing()
     rows = [('NAME', 'PHASE', 'MODE', 'AGENT', 'PORT', 'VM')]
-    for _, state in states:
+    for state in states:
         entry = vms.get(state.get('name'))
-        if state.get('phase') == 'removed':
-            status_text = '-'
-        elif not entry:
+        if not entry:
             status_text = 'absent'
         elif entry.get('id') != state.get('id'):
             status_text = 'foreign'
@@ -969,13 +989,14 @@ def instance_operation(config, directory, state, operation, args):
         apply_operation(config, directory, state, allow_controls == 'true', ref, replace == 'true', squash == 'true')
     elif operation == 'delete-guard':
         delete_guard(config, directory, state, *args)
+    elif operation == 'force-guard':
+        force_guard(config, directory, state, *args)
     elif operation == 'vm-exists':
         emit('yes' if vm_exists(state) else 'no')
     elif operation == 'removed':
-        state['phase'] = 'removed'
-        dev.save(directory, state)
+        remove(directory, state)
         try:
-            for line in review.tidy(state):
+            for line in review.tidy(state, list(dict.fromkeys(r['from'] for r in handoff.received_from(state)))):
                 print(dev.terminal_text(line))
         except Refusal as exc:  # The instance is gone either way; the refs only wait for a manual cleanup.
             print(f'note: refs of this instance not tidied ({exc}); see git for-each-ref refs/sandboxes/')
