@@ -795,12 +795,19 @@ class CloneTests(unittest.TestCase):
         self.agent_commit({'notes.txt': 'later\n'}, branch='feature/x')
         review.review_clone(self.directory, self.state)  # Fetches both VM branches into refs/sandboxes/demo-c/.
         review.apply(self.directory, self.state, False, 'main', extra=())
+        # The refs a source of this instance left; its commits are in the work applied here.
+        git(self.repo, 'update-ref', 'refs/sandboxes/demo-b/main', tip)
+        review.tidy(self.state, ['demo-b'])
+        self.assertEqual(git(self.repo, 'rev-parse', 'refs/sandboxes/demo-b/main').decode().strip(), tip)
         git(self.repo, 'merge', '-q', '--ff-only', 'localvm/demo-c')
         applied = git(self.repo, 'rev-parse', 'localvm/demo-c').decode().strip()
-        lines = review.tidy(self.state)
+        lines = review.tidy(self.state, ['demo-b'])
         self.assertEqual(lines[0], f'deleted branch localvm/demo-c ({applied[:12]}), merged into main')
         self.assertEqual(lines[1:], ['kept refs/sandboxes/demo-c/feature/x: no local branch contains it; '
-                                     'git branch NAME refs/sandboxes/demo-c/feature/x'])
+                                     'git branch NAME refs/sandboxes/demo-c/feature/x to keep it, '
+                                     'or git update-ref -d refs/sandboxes/demo-c/feature/x',
+                                     'deleted refs/sandboxes/demo-b/: every commit is on a local branch or was '
+                                     'applied and merged'])
         refs = git(self.repo, 'for-each-ref', '--format=%(refname)', 'refs/sandboxes/').decode().split()
         self.assertEqual(refs, ['refs/sandboxes/demo-c/feature/x'])
         git(self.repo, 'branch', 'keep', 'refs/sandboxes/demo-c/feature/x')
@@ -909,6 +916,9 @@ class CloneTests(unittest.TestCase):
     def test_destroy_needs_every_commit_reviewed_fetched_and_a_clean_vm(self):
         tip = self.agent_commit({'app.py': 'print(2)\n'})
         review.review_clone(self.directory, self.state)
+        with self.assertRaisesRegex(Refusal, 'not applied; run localvm apply c, or localvm destroy c --force'):
+            self.destroy_check(tip)
+        review.apply(self.directory, self.state, False, '')
         self.destroy_check(tip)
         with self.assertRaisesRegex(Refusal, 'uncommitted changes'):
             self.destroy_check(tip, clean=False)

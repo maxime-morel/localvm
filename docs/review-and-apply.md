@@ -116,14 +116,15 @@ The list is the same for `review` and `apply`.
 
 `destroy [NAME]` checks the VM's current work under its lock, then asks you to type the short name.
 Without a terminal, pass `--confirm NAME`; it supplies the name, it does not bypass the checks.
+Each refusal says what would be lost and names `--force`.
 
 What it requires:
 
 - **No code changes**: it says `no code changes; review not required` and continues.
-- **Changed files or new commits**: a matching review. In snapshot mode, a patch identical to the last
-  review. In clone mode, sbx drops the clone on `rm`, so localvm fetches again and requires any new
-  commits to match the review, a VM `HEAD` that is a fetched branch tip, and no uncommitted changes
-  (discard them with `localvm shell` if you do not want them).
+- **Changed files or new commits**: a matching review, applied with `localvm apply`. In snapshot
+  mode, a patch identical to the last review. In clone mode, sbx drops the clone on `rm`, so localvm
+  fetches again and requires any new commits to match the review, a VM `HEAD` that is a fetched
+  branch tip, and no uncommitted changes (discard them with `localvm shell` if you do not want them).
 - **Handed-over work**: an instance whose work was [handed over](handoff.md) needs no review of its
   own while its current work is exactly what was carried and the target VM was created (phase
   `ready` in `localvm list`). In clone mode, that means its `HEAD` is still the carried commit, no
@@ -133,14 +134,24 @@ Failure to inspect the work still refuses deletion. A stopped VM may start brief
 `stop` alone does not make its work inspectable on the host.
 
 `destroy` deletes everything else in the VM, including ignored data, containers and images: export
-runtime results with [`copy`](copy.md) first. When reviewed changes were not applied, it says where
-they stay: the patch in the state folder (snapshot), or `refs/sandboxes/<name>/*`, which survive
-`rm` (clone). sbx's own warning about clone commits on `rm` is not shown: localvm has checked them
-just before, and prints one line once the VM is removed.
+runtime results with [`copy`](copy.md) first. sbx's own warning about clone commits on `rm` is not
+shown: localvm has checked them just before, and prints one line once the VM is removed.
 
 An instance with no VM (prepared but never created, or removed from sbx by hand) is only marked
 removed, after the same confirmation. One left in `creating` keeps its
 [manual recovery](troubleshooting.md#recovering-an-interrupted-creation).
+
+Of a destroyed instance, only `state.json` stays, reduced to its name, phase, agent and handoff
+records: enough to never reuse the name and to keep the exemption of a source whose work it
+received. `list` no longer shows it, and every command, `status` included, refuses it.
+
+### Forcing
+
+`destroy --force` deletes the VM without starting it and without checking its work: the work not
+reviewed or not applied is lost (clone mode: the commits not fetched and the uncommitted files). It
+still takes the lock, asks for the name, deletes only the VM this instance created, and refuses while
+a session is open in it. Use it to give up on the work, or for a VM that no longer starts or passes
+the checks.
 
 ### Tidying the repository
 
@@ -150,6 +161,8 @@ After the VM is removed, `destroy` tidies the repository and says what it did:
   unless a worktree has it checked out.
 - It deletes each `refs/sandboxes/<name>/*` ref whose commit a local branch contains, or whose
   commits were applied as new commits on a `localvm/<name>` that was then merged.
+- Once `localvm/<name>` is merged, the `refs/sandboxes/<source>/*` of each instance that handed work
+  over to it get the same test. A source destroyed after its target keeps its refs.
 - A detached `HEAD` does not count: it keeps nothing alive.
-- Every other ref is kept and named, with the command to keep it as a branch. A ref that moved
-  meanwhile is never deleted.
+- Every other ref is kept and named, with the commands to keep it as a branch or to delete it. A ref
+  that moved meanwhile is never deleted.

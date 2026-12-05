@@ -206,9 +206,11 @@ class LauncherTests(unittest.TestCase):
                 with patch.object(dev, 'diff', return_value=b'new'):
                     with self.assertRaisesRegex(snapshot.Refusal, 'changed since the last review; run localvm review a'):
                         host.delete_guard(CONFIG, instance, state, 'demo-a')
-                with patch.object(dev, 'diff', return_value=b'old'), patch('sys.stdout', io.StringIO()) as out:
-                    host.delete_guard(CONFIG, instance, state, 'a')
-                self.assertIn('note: the last review was not applied; the reviewed patch stays in', out.getvalue())
+                # Reviewed but not applied is pending work, like unreviewed work.
+                with patch.object(dev, 'diff', return_value=b'old'):
+                    with self.assertRaisesRegex(snapshot.Refusal, 'not applied; run localvm apply a, '
+                                                'or localvm destroy a --force to lose its work'):
+                        host.delete_guard(CONFIG, instance, state, 'a')
                 state['applied'] = {'branch': 'localvm/demo-a', 'commit': state['review']['sha256']}
                 with patch.object(dev, 'diff', return_value=b'old'), patch('sys.stdout', io.StringIO()) as out:
                     host.delete_guard(CONFIG, instance, state, 'demo-a')
@@ -453,10 +455,25 @@ class KitRuleTests(unittest.TestCase):
 
 
 class DestroyMessageTests(unittest.TestCase):
+    def test_forced_destroy_names_what_is_lost_and_still_refuses_an_open_session(self):
+        for mode, lost in (('snapshot', 'the unreviewed or unapplied work of a is lost'),
+                           ('clone', 'the commits not fetched and the uncommitted files of a are lost')):
+            with self.subTest(mode=mode), patch.object(dev, 'owned', return_value={'sessions': 0}), \
+                    patch.object(host, 'confirm_delete') as confirm, patch('sys.stdout', io.StringIO()) as out:
+                host.force_guard(CONFIG, Path('/unused'), {**STATE, 'mode': mode}, 'a')
+            self.assertEqual(out.getvalue(), lost + '\n')
+            confirm.assert_called_once_with('demo-a', 'a', 'a')
+        with patch.object(dev, 'owned', return_value={'sessions': 1}), patch.object(host, 'confirm_delete') as confirm:
+            with self.assertRaisesRegex(snapshot.Refusal, 'session is open'):
+                host.force_guard(CONFIG, Path('/unused'), STATE, 'a')
+            confirm.assert_not_called()
+        # rm needs only the name, never the creation settings.
+        host.transport_arguments({'name': 'demo-a'}, ['rm', '--force', 'demo-a'])
+
     def test_destroy_without_any_review_says_what_to_do(self):
         with patch.object(dev, 'owned', return_value={'sessions': 0}), patch.object(dev, 'sbx') as sbx, \
                 patch.object(dev, 'names', return_value=['demo-a']), patch.object(dev, 'diff', return_value=b'changed'):
-            with self.assertRaisesRegex(snapshot.Refusal, 'run localvm review a, then destroy'):
+            with self.assertRaisesRegex(snapshot.Refusal, 'run localvm review a, or localvm destroy a --force'):
                 host.delete_guard(CONFIG, Path('/unused'), {**STATE, 'phase': 'ready'}, 'demo-a')
             sbx.assert_not_called()
 
@@ -540,8 +557,8 @@ class PortTests(unittest.TestCase):
         lines = output.getvalue().splitlines()
         self.assertEqual(lines[0].split(), ['NAME', 'PHASE', 'MODE', 'AGENT', 'PORT', 'VM'])
         self.assertEqual(lines[1].split(), ['a', 'ready', 'snapshot', 'claude', '22010', 'running'])
-        self.assertEqual(lines[2].split()[-1], '-')
-        self.assertEqual(lines[3].split()[-1], 'foreign')
+        self.assertEqual(lines[2].split()[-1], 'foreign')
+        self.assertEqual(len(lines), 3)
 
 
 class NamingTests(unittest.TestCase):
@@ -812,7 +829,6 @@ class StatusTests(unittest.TestCase):
         self.assertIn('  review   applied as branch localvm/demo-a', applied)
         self.assertEqual(applied[-3:], ['next:', '  git merge localvm/demo-a', '  localvm destroy a'])
         self.assertEqual(self.lines(phase='prepared')[-1], 'next: localvm agent a')
-        self.assertEqual(self.lines(phase='removed')[-1], 'next: localvm agent codex    # a new instance')
         self.assertEqual(self.lines(phase='creating')[-1],
                          'next: # see "Recovering an interrupted creation" in docs/troubleshooting.md')
         empty = self.lines(review={'patch': 'p', 'sha256': hashlib.sha256(b'').hexdigest()})
@@ -826,8 +842,8 @@ class StatusTests(unittest.TestCase):
             out.isatty.return_value = True
             self.assertEqual(host.prompt.next_lines('localvm apply a'), ['', '\x1b[1mnext:\x1b[0m localvm apply a'])
 
-    def test_status_json_keeps_its_fields_and_a_removed_instance_needs_no_sbx(self):
-        state = {**STATE, 'phase': 'removed', 'source_commit': 'a' * 40, 'id': 'x'}
+    def test_status_json_keeps_its_fields(self):
+        state = {**STATE, 'phase': 'prepared', 'source_commit': 'a' * 40}
         with patch.object(dev, 'sbx') as sbx, patch('sys.stdout', io.StringIO()) as out:
             host.status(CONFIG, Path('/unused'), state, True)
         sbx.assert_not_called()

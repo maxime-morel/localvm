@@ -61,7 +61,7 @@ the project's only active instance:
                         [--committed-only]
   review [NAME]         [--no-pager] [--squash]
   apply [NAME]          [--allow-control-files] [--ref BRANCH] [--replace] [--squash]
-  destroy [NAME]        [--confirm NAME]
+  destroy [NAME]        [--confirm NAME] [--force]
   status [NAME]         [--json]
   shell [NAME]
   stop [NAME]
@@ -263,18 +263,21 @@ Example: localvm apply t1, then git merge localvm/<namespace>-t1
 HELP
         ;;
         destroy) cat <<'HELP'
-localvm destroy [NAME] [--confirm NAME]
+localvm destroy [NAME] [--confirm NAME] [--force]
 
 Delete the VM and everything in it. It first checks its current code changes:
 no prior review is needed when there are none. Changed files or new commits
-need a matching review; pending clone edits and unfetched commits are refused.
-A stopped VM may restart for this check. Ignored runtime data is also deleted:
-export it with copy first. On a terminal it asks you to type the name; without one,
-pass --confirm with the short or full name. Then it deletes the localvm/<name>
-branch and the refs/sandboxes/<name>/ refs whose commit another local branch
-contains (merge first); it keeps and names the others.
+need a matching review, applied; pending clone edits and unfetched commits are
+refused. A stopped VM may restart for this check. Ignored runtime data is also
+deleted: export it with copy first. On a terminal it asks you to type the name;
+without one, pass --confirm with the short or full name. Then it deletes the
+localvm/<name> branch and the refs/sandboxes/<name>/ refs whose commit another
+local branch contains (merge first); it keeps and names the others. Only a small
+state.json stays, so that the name is never reused.
 
   --confirm NAME   confirm without a question
+  --force          delete without starting the VM or checking its work, which
+                   is lost; still refused while a session is open
 
 Example: localvm destroy t1 --confirm t1
 HELP
@@ -445,7 +448,7 @@ _localvm() {
         status) words='--json';;
         review) words='--no-pager --squash';;
         apply) words='--allow-control-files --ref --replace --squash';;
-        destroy) words='--confirm';;
+        destroy) words='--confirm --force';;
         completion) words='bash';;
         copy) mapfile -t COMPREPLY < <(compgen -f -- "$cur"); return;;
     esac
@@ -510,7 +513,8 @@ main() {
         [prepare]='--agent --commit --port --committed-only'
         [agent]='--agent --commit --port --committed-only --prompt --resume --model --effort --text-terminal --fullscreen'
         [handoff]='--from --agent --note --send --model --effort --port --committed-only'
-        [review]='--no-pager --squash' [apply]='--allow-control-files --ref --replace --squash' [destroy]='--confirm')
+        [review]='--no-pager --squash' [apply]='--allow-control-files --ref --replace --squash'
+        [destroy]='--confirm --force')
     declare -A options=()
     while [[ $# -gt 0 ]]; do
         option=$1
@@ -533,7 +537,8 @@ main() {
             || fail "unexpected argument for $action: $option; see localvm help $action"
         [[ -z ${options[$option]+set} ]] || fail "duplicate $option"
         case "$option" in
-            --committed-only|--text-terminal|--fullscreen|--resume|--send|--no-pager|--squash|--allow-control-files|--replace|--json|--names|--path)
+            --committed-only|--text-terminal|--fullscreen|--resume|--send|--no-pager|--squash|--allow-control-files\
+            |--replace|--json|--names|--path|--force)
                 options[$option]=true; shift;;
             *) [[ $# -ge 2 ]] || fail "$option needs a value"; options[$option]=$2; shift 2;;
         esac
@@ -791,6 +796,11 @@ main() {
             if [[ ${exists[0]:-} == no ]]; then
                 # Never created, or already gone from sbx: there is no VM to delete.
                 helper delete-guard "$confirm"
+            elif [[ -n ${options[--force]:-} ]]; then
+                # The VM is not started and its work not checked: nothing in it can block the deletion.
+                helper force-guard "$confirm"
+                printf 'Deleting %s: its VM, images, containers and ALL runtime data.\n' "$short"
+                helper transport rm --force "$instance"
             else
                 helper quiet
                 helper envelope

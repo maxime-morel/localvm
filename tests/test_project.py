@@ -384,12 +384,16 @@ class ConfigTests(unittest.TestCase):
         self.assertIn('prepare it with: localvm agent t5 codex', self.cli('agent', 't5').stderr)
         config = project.load(self.path)
         directory, state = project.read_state(config, 'fixture-t1')
-        state['phase'] = 'removed'
-        dev.save(directory, state)
-        for args in (('agent', 't1'), ('review', 't1'), ('prepare', 't1', '--agent', 'codex')):
+        self.assertTrue((directory / 'source.tar').is_file())
+        host.remove(directory, {**state, 'handoffs': [{'from': 'fixture-t0', 'carried': True}]})
+        self.assertEqual([p.name for p in directory.iterdir()], ['state.json'])
+        self.assertEqual(project.read_state(config, 'fixture-t1')[1],
+                         {'schema': 1, 'name': 'fixture-t1', 'phase': 'removed', 'agent': 'codex',
+                          'handoffs': [{'from': 'fixture-t0', 'carried': True}]})
+        for args in (('agent', 't1'), ('review', 't1'), ('status', 't1'), ('prepare', 't1', '--agent', 'codex')):
             with self.subTest(args=args):
                 self.assertIn('t1 was destroyed, and names are never reused', self.cli(*args).stderr)
-        self.assertIn('removed', self.cli('status', 't1').stdout)
+        self.assertNotIn('t1', self.cli('list').stdout)
         self.assertIn('no active instance', self.cli('review').stderr)
         # Removed names still count: the next new instance is t2, never t1 again.
         self.assertIn('prepared t2', self.cli('prepare', '--agent', 'codex').stdout)
@@ -417,15 +421,16 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(host.resolve(config, root, 'agent', 't3', 'codex', False),
                          ('fixture-t3', 't3', 'new'))
 
-    def test_removed_states_with_unknown_values_do_not_break_list(self):
+    def test_removed_states_are_not_listed_and_need_no_sbx(self):
         root = Path(project.load(self.path)['state_root'])
         project.private(root)
         (root / 'fixture-old').mkdir()
         (root / 'fixture-old/state.json').write_text(json.dumps(
-            {'name': 'fixture-old', 'phase': 'removed', 'mode': 'unknown', 'agent': 'claude', 'port': 22010}))
-        with patch.object(dev, 'listing', return_value={}), patch('sys.stdout', io.StringIO()) as out:
+            {'schema': 1, 'name': 'fixture-old', 'phase': 'removed', 'agent': 'claude'}))
+        with patch.object(dev, 'listing') as listing, patch('sys.stdout', io.StringIO()) as out:
             host.list_instances(project.load(self.path), root)
-        self.assertEqual(out.getvalue().splitlines()[1].split()[:3], ['old', 'removed', 'unknown'])
+        listing.assert_not_called()
+        self.assertEqual(out.getvalue(), 'no instances; start one with: localvm agent codex (or claude)\n')
         self.assertEqual(self.cli('list', '--names').stdout, '')
         prepared = self.cli('prepare', '--agent', 'codex')
         self.assertIn('prepared t1', prepared.stdout, prepared.stderr)
