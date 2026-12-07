@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -129,31 +130,25 @@ def untracked_secrets(repo: Path) -> list[str]:
     return sorted(n for n in names if secret_name(n))
 
 
-def archive(repo: Path, revision: str, destination: Path, *, allow_dirty: bool = False) -> dict:
-    """Write a new tar of regular files; reject links, submodules and recognizable secrets.
+# A submodule path is matched as a prefix of `diff --git` headers, quoted or not: Git never escapes
+# printable ASCII other than the quote and the backslash.
+SUBMODULE_PATH = re.compile(r"[ !#-\[\]-~]+")
 
-    Dirty input is only an explicit opt-in to export the COMMIT, never the working tree.
-    No extraction, hooks, filters or signing run on the host. Git archive honors tracked
-    export-ignore/export-subst attributes and local archive settings; this is not
-    a byte-for-byte copy of every tree entry.
-    """
-    if not revision or revision.startswith("-"):
-        raise Refusal("an explicit commit/ref is required")
-    was_dirty = dirty(repo)
-    if was_dirty and not allow_dirty:
-        raise Refusal("the working tree is dirty; commit first, or pass --committed-only to export "
-                      "the commit without local changes")
-    commit = git(repo, "rev-parse", "--verify", f"{revision}^{{commit}}").decode().strip()
+
+def tree_files(repo: Path, commit: str, prefix: str = "") -> tuple[list, list, list, list]:
+    """The regular files of a commit under prefix, after the checks of archive(); returns
+    (payloads, included, excluded, submodules), each submodule as (path, commit)."""
     entries = git(repo, "ls-tree", "-r", "-z", commit).split(b"\0")
+    submodules = []
     for entry in filter(None, entries):
         meta, raw_name = entry.split(b"\t", 1)
-        name = raw_name.decode("utf-8")
+        name = prefix + raw_name.decode("utf-8")
         if meta.startswith(b"160000"):
-            raise Refusal(f"submodule requires a separate reviewed export: {name}")
+            submodules.append((name, meta.split()[2].decode()))
         # Also check omitted links: an outgoing symlink is never silently accepted.
         if meta.startswith(b"120000"):
             target = git(repo, "cat-file", "blob", meta.split()[2].decode()).decode()
-            resolved = PurePosixPath(name).parent / target
+            resolved = PurePosixPath(raw_name.decode("utf-8")).parent / target
             depth = 0
             for part in resolved.parts:
                 depth += -1 if part == ".." else (0 if part == "." else 1)
@@ -162,31 +157,82 @@ def archive(repo: Path, revision: str, destination: Path, *, allow_dirty: bool =
             if not omitted(name):
                 raise Refusal(f"symlink requires review (regular files only): {name}")
     raw = git(repo, "archive", "--format=tar", commit)
-    included, excluded = [], []
-    payloads = []
+    included, excluded, payloads = [], [], []
     with tarfile.open(fileobj=io.BytesIO(raw)) as source:
         for member in source:
             path = PurePosixPath(member.name)
             if path.is_absolute() or ".." in path.parts:
                 raise Refusal("unsafe archive path")
-            if omitted(member.name):
-                excluded.append(member.name)
+            name = prefix + member.name
+            if omitted(name):
+                excluded.append(name)
                 continue
             if member.isdir():
                 continue
             if not member.isfile() or member.size > 16 * 1024 * 1024:
-                raise Refusal(f"not a bounded regular file: {member.name}")
+                raise Refusal(f"not a bounded regular file: {name}")
             data = source.extractfile(member).read()
-            if secret_name(member.name) or SECRET.search(data):
-                raise Refusal(f"potential tracked secret requires review: {member.name} (value withheld)")
-            payloads.append((member, data))
-            included.append(member.name)
+            if secret_name(name) or SECRET.search(data):
+                raise Refusal(f"potential tracked secret requires review: {name} (value withheld)")
+            payloads.append((name, member.mode, data))
+            included.append(name)
+    return payloads, included, excluded, submodules
+
+
+def submodule_repo(repo: Path, path: str, commit: str = "") -> Path:
+    """The local repository of a submodule, checked out at its path; with commit, it must hold it.
+
+    Only local objects are read: localvm never reads the URL in .gitmodules nor contacts it.
+    """
+    if not SUBMODULE_PATH.fullmatch(path):
+        raise Refusal(f"submodule path must be printable ASCII without quotes or backslashes: "
+                      f"{json.dumps(path, ensure_ascii=True)}")
+    child = repo / path
+    if (not (child / ".git").exists() or child.resolve() != repo.resolve() / path
+            or git(child, "rev-parse", "--show-toplevel").decode().strip() != str(child.resolve())):
+        raise Refusal(f"submodule {path} is not initialized on this host; run git submodule update --init {path}")
+    if commit:
+        try:
+            git(child, "cat-file", "-e", f"{commit}^{{commit}}")
+        except Refusal:
+            raise Refusal(f"submodule {path} does not have its recorded commit {commit[:12]}; "
+                          f"run git submodule update --init {path}") from None
+    return child
+
+
+def archive(repo: Path, revision: str, destination: Path, *, allow_dirty: bool = False) -> dict:
+    """Write a new tar of regular files; reject links and recognizable secrets.
+
+    Each submodule"s recorded commit is read from its local repository and written under its path, with
+    the same checks; nested submodules are refused. Dirty input is only an explicit opt-in to export the
+    COMMIT, never the working tree. No extraction, hooks, filters or signing run on the host. Git archive
+    honors tracked export-ignore/export-subst attributes and local archive settings; this is not a
+    byte-for-byte copy of every tree entry.
+    """
+    if not revision or revision.startswith("-"):
+        raise Refusal("an explicit commit/ref is required")
+    was_dirty = dirty(repo)
+    if was_dirty and not allow_dirty:
+        raise Refusal("the working tree is dirty; commit first, or pass --committed-only to export "
+                      "the commit without local changes")
+    commit = git(repo, "rev-parse", "--verify", f"{revision}^{{commit}}").decode().strip()
+    payloads, included, excluded, links = tree_files(repo, commit)
+    submodules = []
+    for path, child_commit in links:
+        files = tree_files(submodule_repo(repo, path, child_commit), child_commit, path + "/")
+        if files[3]:
+            raise Refusal(f"nested submodule refused: {files[3][0][0]}")
+        payloads += files[0]
+        included += files[1]
+        excluded += files[2]
+        submodules.append({"path": path, "commit": child_commit})
     if not included:
         raise Refusal("snapshot is empty after exclusions")
     with destination.open("xb") as out, tarfile.open(fileobj=out, mode="w") as target:
-        for member, data in payloads:
-            info = tarfile.TarInfo(member.name)
-            info.size, info.mode = len(data), 0o755 if member.mode & 0o111 else 0o644
+        for name, mode, data in payloads:
+            info = tarfile.TarInfo(name)
+            info.size, info.mode = len(data), 0o755 if mode & 0o111 else 0o644
             target.addfile(info, io.BytesIO(data))
     return {"source_commit": commit, "uncommitted_omitted": was_dirty, "files": included,
-            "excluded": excluded, "sha256": hashlib.sha256(destination.read_bytes()).hexdigest()}
+            "excluded": excluded, "submodules": submodules,
+            "sha256": hashlib.sha256(destination.read_bytes()).hexdigest()}

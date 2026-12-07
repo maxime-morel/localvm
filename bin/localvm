@@ -255,7 +255,8 @@ Create the branch localvm/<name> from exactly the last review, without touching
 your working tree, index or HEAD: one commit per reviewed commit, authored by
 the agent that made it, with you as committer. Then merge it yourself. Control files are
 refused without --allow-control-files, and an existing localvm/<name> branch
-without --replace; on a terminal you may type yes instead of either.
+without --replace; on a terminal you may type yes instead of either. In snapshot
+mode, a submodule's changes get their own localvm/<name> in its repository.
 
   --allow-control-files   accept reviewed changes to hooks, CI, build or agent files
   --ref BRANCH            clone mode: the VM branch to apply when several have commits

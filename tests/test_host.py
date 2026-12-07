@@ -808,6 +808,24 @@ class VmlessDestroyTests(unittest.TestCase):
         self.assertIn('next: localvm destroy a    # the VM is gone', out.getvalue())
 
 
+class ApplyNextStepsTests(unittest.TestCase):
+    def test_apply_names_each_submodule_branch_to_merge_before_the_project(self):
+        applied = {'branch': 'localvm/demo-a', 'commit': 'f' * 40, 'submodules': ['vendor/child']}
+        state = {**STATE, 'review': {'patch': 'p'}}
+
+        def apply(*_args):
+            state['applied'] = applied
+            return 'applied'
+
+        with patch.object(host.review, 'apply', side_effect=apply), patch.object(dev, 'save'), \
+                patch.object(host.review, 'extra_controls', return_value=()), \
+                patch('sys.stdout', io.StringIO()) as out:
+            host.apply_operation(CONFIG, Path('/unused'), state, False, '', False, False)
+        self.assertEqual(out.getvalue().split('\n')[-6:], [
+            'next:',
+            '  # vendor/child: merge localvm/demo-a into the branch you publish, and push it before the project',
+            '  git merge localvm/demo-a', '  git submodule update', '  localvm destroy a', ''])
+
 class StatusTests(unittest.TestCase):
     def lines(self, **changes):
         state = {**STATE, 'phase': 'ready', 'source_commit': 'a' * 40, **changes}

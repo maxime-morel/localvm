@@ -7,8 +7,8 @@ Back to the [README](../README.md#commands).
 `review [NAME]` takes a fresh snapshot of the VM's work and shows **each commit that `apply` will
 write**, in this order:
 
-1. a header: the imported commit and the saved patch (snapshot), or the base (clone), and the
-   instances that handed work over;
+1. a header: the imported commit, each submodule and the saved patch (snapshot), or the base (clone),
+   and the instances that handed work over;
 2. a table of the commits: number, VM commit, agent, lines added and removed, files, subject;
 3. the files changed in total;
 4. the control files found in any commit, or one line when there are none;
@@ -135,6 +135,14 @@ Per mode:
   but the VM never saw (a tracked `.env.example` left out of the import, an `export-ignore` file) is
   refused with the patch path: copy that change by hand, or `apply --squash` when only an
   intermediate commit touches it.
+- **snapshot with [submodules](modes.md#submodules)**: each reviewed patch is split by path. The
+  part inside a submodule is replayed in the submodule's repository, on its recorded commit, as a
+  commit with the same message and author, and gives the branch `localvm/<name>` there; a commit that
+  does not touch the submodule gives none. Each commit of your project then points to the submodule's
+  commit of the same step. `--replace` and the typed `yes` cover both branches. After `git merge`,
+  run `git submodule update`: the new commits are already in the submodule's local repository. To
+  publish them, merge the submodule's `localvm/<name>` into one of its branches
+  ([Submodules](modes.md#submodules)).
 - **clone**: on top of the commit where the VM branch left your history, and each new commit must
   have exactly the files of the VM commit it replays. The commits on `localvm/<name>` are new ones,
   not the VM's: `refs/sandboxes/<name>/*` keep the VM's. When several branches carry new commits,
@@ -195,7 +203,8 @@ the checks.
 After the VM is removed, `destroy` tidies the repository and says what it did:
 
 - It deletes `localvm/<name>` once another local branch contains it (merge first, then destroy),
-  unless a worktree has it checked out.
+  unless a worktree has it checked out. The same rule applies to `localvm/<name>` in each submodule,
+  with the submodule's own branches.
 - It deletes each `refs/sandboxes/<name>/*` ref whose commit a local branch contains, or whose
   commits were applied as new commits on a `localvm/<name>` that was then merged.
 - Once `localvm/<name>` is merged, the `refs/sandboxes/<source>/*` of each instance that handed work

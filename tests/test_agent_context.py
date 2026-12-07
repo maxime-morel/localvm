@@ -38,6 +38,14 @@ class AgentContextTests(unittest.TestCase):
         clone = agent_context.instructions({**self.state, 'mode': 'clone'})
         self.assertIn('only commits are returned', clone)
         self.assertNotIn('main branch is not guaranteed', clone)
+        self.assertNotIn('submodule', text)
+
+    def test_snapshot_context_names_the_submodules_imported_as_folders(self):
+        state = {**self.state, 'submodules': [{'path': 'lib', 'commit': 'b' * 40},
+                                              {'path': 'vendor/x', 'commit': 'c' * 40}]}
+        text = agent_context.instructions(state)
+        self.assertIn('without a .git of their own: lib, vendor/x.', text)
+        self.assertIn('Do not run git submodule commands', text)
 
     def test_only_the_configured_commands_are_listed_with_the_operator_address(self):
         text = agent_context.instructions(self.state, '/tmp/dev.py', ['build', 'test'], 'http://127.0.0.1:18400/docs')

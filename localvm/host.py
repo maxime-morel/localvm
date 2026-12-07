@@ -284,8 +284,9 @@ def prepare_state(config, directory, instance, agent, revision, port, committed_
         if config['mode'] == 'snapshot':
             manifest = archive(repo, revision, directory / 'source.tar', allow_dirty=committed_only)
             state.update(workdir=dev.SNAPSHOT_WORK, **manifest)
+            subs = ''.join(f", submodule {s['path']} at {s['commit'][:12]}" for s in manifest['submodules'])
             detail = (f"{manifest['source_commit'][:12]} ({len(manifest['files'])} files, "
-                      f"{len(manifest['excluded'])} excluded); uncommitted files never imported")
+                      f"{len(manifest['excluded'])} excluded{subs}); uncommitted files never imported")
         else:
             base, branch = clone.start_point(repo, revision, committed_only)
             state.update(workdir=config['repo'], base=base, source_commit=base, branch=branch,
@@ -318,7 +319,7 @@ def new_target(config, directory, instance, agent, port, source_dir, source, com
             handoff.write_private(directory / 'source.tar', data)
             state = initial_state(config, instance, agent, port)
             state.update(workdir=dev.SNAPSHOT_WORK, **{k: source[k] for k in (
-                'source_commit', 'files', 'excluded', 'uncommitted_omitted', 'sha256')})
+                'source_commit', 'files', 'excluded', 'submodules', 'uncommitted_omitted', 'sha256')})
             dev.save(directory, state)
         except BaseException:
             shutil.rmtree(directory)
@@ -839,7 +840,13 @@ def apply_operation(config, directory, state, allow_controls, ref, replace, squa
     print(dev.terminal_text(review.apply(directory, state, allow_controls, ref, replace,
                                          review.extra_controls(config), squash)))
     dev.save(directory, state)
-    print('\n'.join(prompt.next_lines(f'git merge {state["applied"]["branch"]}',
+    # The merge moves the submodule pointers to commits that apply wrote in their repositories,
+    # which reach others only through a branch of the submodule.
+    branch, children = state['applied']['branch'], state['applied'].get('submodules', [])
+    publish = [f'# {path}: merge {branch} into the branch you publish, and push it before the project'
+               for path in children]
+    update = ['git submodule update'] if children else []
+    print('\n'.join(prompt.next_lines(*publish, f'git merge {branch}', *update,
                                       f'localvm destroy {project.short(config, state["name"])}')))
 
 

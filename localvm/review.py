@@ -4,17 +4,19 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import unicodedata
 
 from localvm import clone, project, prompt, vm
-from localvm.snapshot import Refusal, clean_env, git, omitted, operator_identity
+from localvm.snapshot import Refusal, clean_env, git, omitted, operator_identity, submodule_repo
 
 # Files that make a tool, a hook, a build or the agent itself run code on the host
 # once the change is applied and someone runs the usual commands there.
@@ -36,6 +38,7 @@ CONTROL_SUFFIXES = tuple(f'.config.{ext}' for ext in ('js', 'mjs', 'cjs', 'ts', 
 # Git names the mode on these lines; an unchanged mode appears only on the index line.
 SPECIAL_MODE = re.compile(rb'(?:new file mode|new mode|old mode|deleted file mode|index [0-9a-f]+\.\.[0-9a-f]+) '
                           rb'(?:120000|160000|100755)')
+GITLINK = re.compile(rb'(?:new file mode|new mode|old mode|deleted file mode|index [0-9a-f]+\.\.[0-9a-f]+) 160000')
 
 
 def header_name(line: bytes) -> tuple[str, bool]:
@@ -60,7 +63,19 @@ def output_default(config: dict) -> str:
     return config.get('review', {}).get('output', 'pager')
 
 
-def control_paths(diff: bytes, extra=()) -> list[str]:
+def controlled(name: str, names: set[str], folders: tuple[str, ...]) -> bool:
+    lower = name.lower()
+    parts = lower.split('/')
+    return (omitted(name) or omitted(lower) or parts[0] in CONTROL_DIRS
+            or any(lower.startswith(f) or lower == f[:-1] for f in folders)
+            or any(p.startswith(('dockerfile', 'compose.', 'docker-compose.')) for p in parts)
+            or parts[-1].endswith(CONTROL_SUFFIXES)
+            or any(p in names for p in parts))
+
+
+def control_paths(diff: bytes, extra=(), roots=()) -> list[str]:
+    """The control files of a diff. A path inside a submodule (roots) is also checked from the submodule's
+    root, where its folders such as .github/ act."""
     # Git quotes unusual names. Keep the entire escaped header when parsing is
     # ambiguous: this is a warning inventory, never an allowlist for application.
     names = CONTROL_NAMES | {e.lower() for e in extra if not e.endswith('/')}
@@ -73,15 +88,42 @@ def control_paths(diff: bytes, extra=()) -> list[str]:
                 found.add(name)
             continue
         name, parsed = header_name(line)
-        lower = name.lower()
-        parts = lower.split('/')
-        if (not parsed or omitted(name) or omitted(lower) or parts[0] in CONTROL_DIRS
-                or any(lower.startswith(f) or lower == f[:-1] for f in folders)
-                or any(p.startswith(('dockerfile', 'compose.', 'docker-compose.')) for p in parts)
-                or parts[-1].endswith(CONTROL_SUFFIXES)
-                or any(p in names for p in parts)):
+        inside = [name[len(root) + 1:] for root in roots if name.startswith(root + '/')]
+        if not parsed or any(controlled(n, names, folders) for n in [name, *inside]):
             found.add(name)
     return sorted(found)
+
+
+def gitlinks(diff: bytes) -> list[str]:
+    """The paths where a diff adds, removes or changes a submodule entry."""
+    found, name = set(), None
+    for line in diff.split(b'\n'):
+        if line.startswith(b'diff --git '):
+            name = header_name(line)[0]
+        elif name and GITLINK.fullmatch(line):
+            found.add(name)
+    return sorted(found)
+
+
+def split(patch: bytes, roots) -> tuple[bytes, dict[str, bytes]]:
+    """The project's part of a patch and each submodule's part, by the path of each `diff --git` header.
+
+    A submodule path is printable ASCII without quotes (snapshot.SUBMODULE_PATH), so it starts the
+    header as is, whether Git quotes the rest of the name or not."""
+    project_part, parts = [], {root: [] for root in roots}
+    # A line from a file's content starts with a space, + or -: only headers start with `diff`.
+    for chunk in re.split(rb'(?m)^(?=diff --git )', patch):
+        for root in roots:
+            raw = root.encode()
+            if chunk.startswith((b'diff --git a/' + raw + b'/', b'diff --git "a/' + raw + b'/')):
+                parts[root].append(chunk)
+                break
+            if chunk.startswith(b'diff --git a/' + raw + b' b/' + raw + b'\n'):
+                raise Refusal(f'the reviewed changes replace the submodule {root} with a file; '
+                              'restore its folder in the VM, then review again')
+        else:
+            project_part.append(chunk)
+    return b''.join(project_part), {root: b''.join(chunks) for root, chunks in parts.items()}
 
 
 def shown(path: str) -> str:
@@ -130,10 +172,10 @@ def summary(diff: bytes) -> str:
                    for a, r, (_, _, path) in zip(added, removed, found))
 
 
-def changes(total: bytes, controlled: bytes, extra=(), title='Files changed') -> list:
+def changes(total: bytes, checked: bytes, extra=(), title='Files changed', roots=()) -> list:
     """The files changed, then the control files found in them: one line when there are none."""
     parts = [('title', f'{title}\n'.encode()), ('', summary(total).encode() + b'\n')]
-    paths = control_paths(controlled, extra)
+    paths = control_paths(checked, extra, roots)
     untrusted = b'Untrusted changes from the VM: read every line before localvm apply.\n'
     if not paths:
         return parts + [('', b'Control files: none detected (not a safety guarantee).\n' + untrusted)]
@@ -309,14 +351,14 @@ def commit_table(commits: list, patches: list) -> str:
                    f'{files:<{width[5]}}  {subject}\n' for n, vm_commit, agent, a, r, files, subject in table)
 
 
-def series_document(series: dict, digest: str, extra=()) -> list:
+def series_document(series: dict, digest: str, extra=(), roots=()) -> list:
     """Every commit that apply will write, each with its message as committed and its diff; with several
     commits, each also lists its files."""
     commits = series['commits']
     patches = [decoded(c['patch']) for c in commits]
     count = len(commits)
     parts = [('', commit_table(commits, patches).encode() + b'\n'),
-             *changes(decoded(series['total']), b'\n'.join(patches), extra)]
+             *changes(decoded(series['total']), b'\n'.join(patches), extra, roots=roots)]
     for number, (item, patch) in enumerate(zip(commits, patches), 1):
         message = ''.join(f'    {line}\n' if line else '\n'
                           for line in commit_message(item, digest).rstrip('\n').split('\n'))
@@ -324,7 +366,7 @@ def series_document(series: dict, digest: str, extra=()) -> list:
                                           f'{item["instance"]} ({item["agent"]})\n'.encode()),
                   ('', message.encode() + b'\n')]
         if count > 1:
-            controls = control_paths(patch, extra)
+            controls = control_paths(patch, extra, roots)
             parts.append(('', summary(patch).encode()))
             if controls:
                 parts.append(('alert', f'Control files: {", ".join(map(shown, controls))}\n'.encode()))
@@ -364,6 +406,7 @@ def review_snapshot(directory: Path, state: dict, extra=(), squash: bool = False
     title = ('title', f'localvm review {state["name"]} (snapshot)\n'.encode())
     if not patch:
         return [title, ('', b'no code changes.')]
+    roots = [s['path'] for s in state.get('submodules', [])]
     commits = snapshot_commits(state, data)
     series = {'start': state['source_commit'], 'tip': None, 'tree': None, 'total': encoded(patch),
               'squashed': data['squashed'], 'commits': commits}
@@ -372,12 +415,15 @@ def review_snapshot(directory: Path, state: dict, extra=(), squash: bool = False
     lineage = [('from', f'{r["from"]} ({r["from_agent"]}), {plural(r["files"], "file")} carried: '
                         f'{home(directory / r["dir"] / "carried.diff")}')
                for r in state.get('handoffs', []) if r.get('carried')]
-    head = [title, ('', fields(('imported', state['source_commit'][:12]), *lineage, ('patch', home(out))) + b'\n')]
+    submodules = [('submodule', f'{s["path"]} at {s["commit"][:12]}, its changes applied in its own repository')
+                  for s in state.get('submodules', [])]
+    head = [title, ('', fields(('imported', state['source_commit'][:12]), *submodules, *lineage,
+                               ('patch', home(out))) + b'\n')]
     if commits:
         return [*head, ('title', f'{plural(len(commits), "commit")}, applied one by one\n'.encode()),
-                *series_document(series, series_digest, extra)]
+                *series_document(series, series_digest, extra, roots)]
     note = f'History not kept ({data["squashed"]}).\n' if data['squashed'] else ''
-    return [*head, ('', note.encode()), *changes(patch, patch, extra, 'Files changed, applied as one commit'),
+    return [*head, ('', note.encode()), *changes(patch, patch, extra, 'Files changed, applied as one commit', roots),
             ('', b'\n' + patch)]
 
 
@@ -486,9 +532,9 @@ def reviewed_patch(directory: Path, state: dict) -> bytes:
     return patch
 
 
-def check_controls(diff: bytes, allowed: bool, extra=()) -> None:
+def check_controls(diff: bytes, allowed: bool, extra=(), roots=()) -> None:
     """Control files need --allow-control-files, or a typed yes on a terminal."""
-    paths = control_paths(diff, extra)
+    paths = control_paths(diff, extra, roots)
     if not paths or allowed:
         return
     listing = ('the reviewed changes touch control files:\n'
@@ -511,33 +557,43 @@ def checked_out(repo: Path, branch: str) -> bool:
     return f'branch refs/heads/{branch}' in lines
 
 
-def target_branch(repo: Path, state: dict, replace: bool) -> tuple[str, bool]:
-    """The branch localvm/<name>, and whether it already exists and may be moved:
-    --replace, or a typed yes on a terminal."""
+def where(path: str) -> str:
+    """Words after a branch name: nothing for the project, the submodule otherwise."""
+    return f' in submodule {path}' if path else ''
+
+
+def target_branch(repos: list[tuple[Path, str]], state: dict, replace: bool) -> tuple[str, bool]:
+    """The branch localvm/<name>, and whether it already exists and may be moved: --replace, or a typed
+    yes on a terminal. repos: each repository with its submodule path, '' for the project; one answer
+    covers them all."""
     target = f'localvm/{state["name"]}'
-    tip = branch_tip(repo, target)
-    if not tip:
+    tips = [(repo, path, branch_tip(repo, target)) for repo, path in repos]
+    tips = [(repo, path, tip) for repo, path, tip in tips if tip]
+    if not tips:
         return target, False
-    if checked_out(repo, target):
-        raise Refusal(f'branch {target} is checked out; switch to another branch, then apply again')
+    for repo, path, _ in tips:
+        if checked_out(repo, target):
+            raise Refusal(f'branch {target}{where(path)} is checked out; switch to another branch, then apply again')
     if replace:
         return target, True
-    exists = f'branch {target} already exists at {tip[:12]}'
+    _, path, tip = tips[0]
+    exists = f'branch {target}{where(path)} already exists at {tip[:12]}'
     if not prompt.interactive():
         raise Refusal(f'{exists}; merge it first, or pass --replace to move it to this review')
-    print(f'{exists}; to keep that commit, first run: git branch <new-name> {tip[:12]}')
+    command = f'git -C {shlex.quote(path)}' if path else 'git'
+    print(f'{exists}; to keep that commit, first run: {command} branch <new-name> {tip[:12]}')
     if prompt.ask('type yes to replace it with this review: ') != 'yes':
         raise Refusal('not applied')
     return target, True
 
 
-def set_branch(repo: Path, target: str, commit: str, replace: bool) -> str:
+def set_branch(repo: Path, target: str, commit: str, replace: bool, path: str = '') -> str:
     """Create the branch, or move it; -f refuses a branch checked out in any worktree."""
     old = branch_tip(repo, target)
     git(repo, 'branch', '--no-track', *(['-f'] if replace else []), target, commit)
     # The branch reflog goes with the branch on destroy, so name the old commit now.
-    return (f'moved branch {target} from {old[:12]} to {commit[:12]}' if replace
-            else f'created branch {target} at {commit[:12]}')
+    return (f'moved branch {target}{where(path)} from {old[:12]} to {commit[:12]}' if old
+            else f'created branch {target}{where(path)} at {commit[:12]}')
 
 
 class NotApplied(Refusal):
@@ -546,28 +602,45 @@ class NotApplied(Refusal):
         self.number = number
 
 
-def replay(repo: Path, directory: Path, start: str, patches: list[bytes]) -> list[str]:
-    """The tree after each patch, applied in turn to start in a private index: the working tree,
-    the index and HEAD of the repository are never touched."""
+@contextlib.contextmanager
+def private_index(directory: Path):
+    """The environment of a private index in the state folder: the working tree, the index and HEAD of
+    the repository are never touched."""
     index = directory / 'apply.index'
     project.no_links(index)
     index.unlink(missing_ok=True)
-    private = {'GIT_INDEX_FILE': str(index)}
-    trees = []
     try:
+        yield {'GIT_INDEX_FILE': str(index)}
+    finally:
+        index.unlink(missing_ok=True)
+
+
+def replay(repo: Path, directory: Path, start: str, patches: list[bytes], strip: int = 1) -> list[str]:
+    """The tree after each patch, applied in turn to start in a private index. strip removes that many
+    leading path components (git apply -p): 2 for a patch of the submodule sub, written a/sub/..."""
+    trees = []
+    with private_index(directory) as private:
         git(repo, 'read-tree', start, env=private)
         for number, patch in enumerate(patches, 1):
             if patch:
                 # The verified bytes go through stdin, so a file cannot change between check and use.
                 # --whitespace=nowarn: a repository's apply.whitespace=fix would change the reviewed lines.
                 try:
-                    git(repo, 'apply', '--cached', '--whitespace=nowarn', '-', env=private, input=patch)
+                    git(repo, 'apply', '--cached', '--whitespace=nowarn', f'-p{strip}', '-', env=private,
+                        input=patch)
                 except Refusal:
                     raise NotApplied(number) from None
             trees.append(git(repo, 'write-tree', env=private).decode().strip())
-    finally:
-        index.unlink(missing_ok=True)
     return trees
+
+
+def linked(repo: Path, directory: Path, tree: str, links: dict[str, str]) -> str:
+    """The tree with each submodule entry pointing to the given commit."""
+    with private_index(directory) as private:
+        git(repo, 'read-tree', tree, env=private)
+        for path, commit in links.items():
+            git(repo, 'update-index', '--cacheinfo', f'160000,{commit},{path}', env=private)
+        return git(repo, 'write-tree', env=private).decode().strip()
 
 
 def load_series(directory: Path, state: dict) -> dict:
@@ -596,10 +669,27 @@ def squash_message(state: dict, series_digest: str) -> list[str]:
     return ['-m', f'localvm: reviewed work from {state["name"]}', '-m', details, *(['-m', trailers] if trailers else [])]
 
 
+def write_commit(repo: Path, parent: str, tree: str, item: dict | None, state: dict, digest: str,
+                 committer: dict) -> str:
+    """One reviewed commit, or with no item the single commit of the whole review. The agent wrote the
+    change and the operator reviewed and accepted it: Git's author/committer pair says exactly that.
+    No signing program runs on the host."""
+    agent = item['agent'] if item else state['agent']
+    identity = {'GIT_AUTHOR_NAME': f'{agent} via localvm', 'GIT_AUTHOR_EMAIL': f'{agent}@localvm.invalid',
+                **committer}
+    if item:
+        return git(repo, 'commit-tree', '--no-gpg-sign', '-p', parent, '-F', '-', tree, env=identity,
+                   input=commit_message(item, digest).encode()).decode().strip()
+    return git(repo, 'commit-tree', '--no-gpg-sign', '-p', parent, *squash_message(state, digest), tree,
+               env=identity).decode().strip()
+
+
 def apply_series(directory: Path, state: dict, key: str, allow_controls: bool, replace: bool, extra,
-                 squash: bool) -> tuple[str, str, int]:
+                 squash: bool) -> tuple[list[str], str, int, list[str]]:
     """Write the reviewed commits, or one commit for all of them, on the commit the review started from.
-    Returns the branch line, that commit and the number of commits written."""
+    A submodule's part of each commit is written in its own repository, and the project's commit points
+    to it. Returns the branch lines, that commit, the number of commits written and the submodules
+    that received commits."""
     repo = Path(state['repo'])
     series = load_series(directory, state)['branches'].get(key)
     if not series:
@@ -609,6 +699,12 @@ def apply_series(directory: Path, state: dict, key: str, allow_controls: bool, r
     commits = [] if squash else series['commits']
     patches = [decoded(c['patch'], 'invalid saved review') for c in commits] or [total]
     committer = operator_identity(repo)
+    # A submodule entry written in the VM points to a commit that exists only there.
+    links = gitlinks(b'\n'.join(patches))
+    if links:
+        raise Refusal('the reviewed changes add, remove or change a submodule entry: '
+                      + ', '.join(json.dumps(link, ensure_ascii=True) for link in links)
+                      + '; its commits cannot come back: undo it in the VM, then review again')
     if state['mode'] == 'snapshot':
         # The VM never saw these tracked files, so a change at their path cannot be merged
         # onto the imported commit: the agent wrote a file the commit already has.
@@ -621,43 +717,74 @@ def apply_series(directory: Path, state: dict, key: str, allow_controls: bool, r
                     else '')
             raise Refusal('the reviewed patch writes paths that the imported commit has but the VM never saw: '
                           f'{names}; copy those changes by hand from {directory / state["review"]["patch"]}{hint}')
+    roots = [s['path'] for s in state.get('submodules', [])]
+    parts = [split(p, roots) for p in patches]
+    total_parts = split(total, roots)
     # Refusals that ask nothing come first, so no typed answer is followed by one: the trees are built
-    # in a private index before the questions, and only the branch is written after them.
+    # in a private index before the questions, and only the commits and branches are written after them.
+    what = 'commit {} of the review' if commits else 'the reviewed patch'
     try:
-        trees = replay(repo, directory, start, patches)
+        trees = replay(repo, directory, start, [own for own, _ in parts])
     except NotApplied as failed:
-        where = f'commit {failed.number} of the review' if commits else 'the reviewed patch'
         if state['mode'] == 'snapshot':
-            raise Refusal(f'{where} does not apply to the imported commit (an export-subst or export-ignore '
-                          f'file?); read {directory / state["review"]["patch"]}') from None
-        raise Refusal(f'{where} does not apply to {start[:12]}; run localvm review again') from None
-    if commits and replay(repo, directory, start, [total])[-1] != trees[-1]:
+            raise Refusal(f'{what.format(failed.number)} does not apply to the imported commit (an export-subst '
+                          f'or export-ignore file?); read {directory / state["review"]["patch"]}') from None
+        raise Refusal(f'{what.format(failed.number)} does not apply to {start[:12]}; '
+                      'run localvm review again') from None
+    if commits and replay(repo, directory, start, [total_parts[0]])[-1] != trees[-1]:
         raise Refusal('the reviewed commits do not add up to the reviewed changes; run localvm review again')
     # Clone mode: each replayed commit must have exactly the files of the VM commit it stands for.
     pairs = zip([c['tree'] for c in commits], trees) if commits else [(series['tree'], trees[-1])]
     if any(expected and expected != built for expected, built in pairs):
         raise Refusal("replaying the reviewed changes does not give the VM's files; run localvm review again")
-    target, replace = target_branch(repo, state, replace)
-    check_controls(b'\n'.join(patches), allow_controls, extra)
+    children = []
+    for submodule in state.get('submodules', []):
+        path, base = submodule['path'], submodule['commit']
+        own = [part[path] for _, part in parts]
+        if not any(own):
+            continue
+        child = submodule_repo(repo, path, base)
+        strip = 2 + path.count('/')
+        try:
+            child_trees = replay(child, directory, base, own, strip)
+        except NotApplied as failed:
+            raise Refusal(f'{what.format(failed.number)} does not apply to the submodule {path} at {base[:12]}; '
+                          f'read {directory / state["review"]["patch"]}') from None
+        if commits and replay(child, directory, base, [total_parts[1][path]], strip)[-1] != child_trees[-1]:
+            raise Refusal('the reviewed commits do not add up to the reviewed changes; run localvm review again')
+        children.append((path, base, child, child_trees))
+    target, replace = target_branch([(repo, ''), *((child, path) for path, _, child, _ in children)], state,
+                                    replace)
+    check_controls(b'\n'.join(patches), allow_controls, extra, roots)
     digest = state['review']['series_sha256']
-    # The agent wrote the change and the operator reviewed and accepted it: Git's
-    # author/committer pair says exactly that. No signing program runs on the host.
+    items = commits or [None]
+    lines, steps, received = [], [{} for _ in items], []
+    for path, base, child, child_trees in children:
+        parent, previous, written_here = base, git(child, 'rev-parse', base + '^{tree}').decode().strip(), 0
+        for step, (item, tree) in enumerate(zip(items, child_trees)):
+            if tree != previous:
+                parent, previous = write_commit(child, parent, tree, item, state, digest, committer), tree
+                written_here += 1
+            steps[step][path] = parent
+        if not written_here:
+            continue
+        received.append(path)
+        lines.append(f'{set_branch(child, target, parent, replace, path)}: {plural(written_here, "commit")} '
+                     f'on {base[:12]}.')
     parent = start
-    for item, tree in zip(commits, trees):
-        identity = {'GIT_AUTHOR_NAME': f'{item["agent"]} via localvm',
-                    'GIT_AUTHOR_EMAIL': f'{item["agent"]}@localvm.invalid', **committer}
-        parent = git(repo, 'commit-tree', '--no-gpg-sign', '-p', parent, '-F', '-', tree, env=identity,
-                     input=commit_message(item, digest).encode()).decode().strip()
-    if not commits:
-        identity = {'GIT_AUTHOR_NAME': f'{state["agent"]} via localvm',
-                    'GIT_AUTHOR_EMAIL': f'{state["agent"]}@localvm.invalid', **committer}
-        parent = git(repo, 'commit-tree', '--no-gpg-sign', '-p', start, *squash_message(state, digest), trees[-1],
-                     env=identity).decode().strip()
-    return set_branch(repo, target, parent, replace), start, len(commits)
+    for item, tree, links in zip(items, trees, steps):
+        parent = write_commit(repo, parent, linked(repo, directory, tree, links) if links else tree, item, state,
+                              digest, committer)
+    return [set_branch(repo, target, parent, replace), *lines], start, len(commits), received
 
 
 def written(count: int) -> str:
     return f'{count} reviewed commit{"s" * (count != 1)}' if count else 'the reviewed work as one commit'
+
+
+def applied_lines(done: list[str], first: str) -> str:
+    """The project's branch line ending with first, then one line per submodule branch."""
+    return '\n'.join([f'{done[0]}: {first}', *done[1:]])
 
 
 def apply(directory: Path, state: dict, allow_controls: bool, ref: str, replace: bool = False, extra=(),
@@ -668,10 +795,11 @@ def apply(directory: Path, state: dict, allow_controls: bool, ref: str, replace:
             raise Refusal('--ref is only for clone mode')
         if not reviewed_patch(directory, state):
             raise Refusal('the last review found no changes; nothing to apply')
-        done, start, count = apply_series(directory, state, 'HEAD', allow_controls, replace, extra, squash)
+        done, start, count, children = apply_series(directory, state, 'HEAD', allow_controls, replace, extra,
+                                                    squash)
         marker = state['review']['sha256']
-        line = (f'{done}: {written(count)} on the imported commit {start[:12]}.' if count
-                else f'{done}: the reviewed patch on the imported commit {start[:12]}.')
+        line = applied_lines(done, f'{written(count)} on the imported commit {start[:12]}.' if count
+                             else f'the reviewed patch on the imported commit {start[:12]}.')
     else:
         work = state['review']['branches']
         if not work:
@@ -681,11 +809,13 @@ def apply(directory: Path, state: dict, allow_controls: bool, ref: str, replace:
         if not ref and len(work) > 1:
             raise Refusal('several branches carry new commits: ' + ', '.join(sorted(work)) + '; pass --ref BRANCH')
         branch = ref or next(iter(work))
-        done, start, count = apply_series(directory, state, branch, allow_controls, replace, extra, squash)
+        done, start, count, children = apply_series(directory, state, branch, allow_controls, replace, extra,
+                                                    squash)
         # applied() compares the VM commit that was reviewed, not the commits written here.
         marker = work[branch]
-        line = f'{done}: {written(count)} of the VM branch {branch}, on {start[:12]}.'
-    state['applied'] = {'branch': f'localvm/{state["name"]}', 'commit': marker}
+        line = applied_lines(done, f'{written(count)} of the VM branch {branch}, on {start[:12]}.')
+    state['applied'] = {'branch': f'localvm/{state["name"]}', 'commit': marker,
+                        **({'submodules': children} if children else {})}
     return line + '\nYour working tree, index and HEAD are unchanged.'
 
 
@@ -697,6 +827,27 @@ def contains(repo: Path, ancestor: str, commit: str) -> bool:
     return True
 
 
+def tidy_branch(repo: Path, target: str, path: str = '') -> tuple[list[str], bool]:
+    """Delete the branch once another local branch contains it; returns the lines and whether it was merged."""
+    tip = branch_tip(repo, target)
+    if not tip:
+        return [], False
+    holders = set(git(repo, 'for-each-ref', '--format=%(refname)', '--contains', tip, 'refs/heads/')
+                  .decode().split()) - {f'refs/heads/{target}'}
+    if checked_out(repo, target):
+        return [f'kept branch {target}{where(path)}: a worktree has it checked out'], bool(holders)
+    if holders:
+        git(repo, 'update-ref', '-d', f'refs/heads/{target}', tip)
+        return [f'deleted branch {target}{where(path)} ({tip[:12]}), merged into '
+                + ', '.join(sorted(h.removeprefix('refs/heads/') for h in holders))], True
+    if path:
+        command = f'git -C {shlex.quote(path)}'
+        return [f'kept branch {target}{where(path)}: no other branch of the submodule contains it; '
+                f'merge it into one of its branches, then {command} branch -d {target}'], False
+    return [f'kept branch {target}: no other local branch contains it; '
+            f'git merge {target}, then git branch -d {target}'], False
+
+
 def tidy(state: dict, sources=()) -> list[str]:
     """After destroy: delete the refs this instance left in the repository once nothing is lost.
 
@@ -704,25 +855,20 @@ def tidy(state: dict, sources=()) -> list[str]:
     alive. refs/sandboxes/<name>/* (fetched by sbx, kept by sbx rm) go once a local branch contains
     their commit, or once the commits they hold were applied, as new commits, on a branch that was then
     merged; once it is merged, the refs of the sources that handed work over to it get the same test.
+    A submodule's localvm/<name> follows the rule of the project's, in its own repository.
     Each deletion names the expected old value, so a ref that moved meanwhile is kept."""
     repo, name = Path(state['repo']), state['name']
-    lines = []
     target = f'localvm/{name}'
-    tip = branch_tip(repo, target)
-    merged = False
-    if tip:
-        holders = set(git(repo, 'for-each-ref', '--format=%(refname)', '--contains', tip, 'refs/heads/')
-                      .decode().split()) - {f'refs/heads/{target}'}
-        merged = bool(holders)
-        if checked_out(repo, target):
-            lines.append(f'kept branch {target}: a worktree has it checked out')
-        elif holders:
-            git(repo, 'update-ref', '-d', f'refs/heads/{target}', tip)
-            lines.append(f'deleted branch {target} ({tip[:12]}), merged into '
-                         + ', '.join(sorted(h.removeprefix('refs/heads/') for h in holders)))
-        else:
-            lines.append(f'kept branch {target}: no other local branch contains it; '
-                         f'git merge {target}, then git branch -d {target}')
+    lines, merged = tidy_branch(repo, target)
+    for submodule in state.get('submodules', []):
+        path = submodule['path']
+        try:
+            child = submodule_repo(repo, path)
+        except Refusal:
+            if path in (state.get('applied') or {}).get('submodules', []):
+                lines.append(f'could not check branch {target}{where(path)}: it is not initialized on this host')
+            continue
+        lines += tidy_branch(child, target, path)[0]
     applied_tip = (state.get('applied') or {}).get('commit', '') if merged and state['mode'] == 'clone' else ''
     for owner in [name, *(sources if merged else [])]:
         prefix = f'refs/sandboxes/{owner}/'
