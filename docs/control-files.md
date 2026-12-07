@@ -7,7 +7,8 @@ guarantee: read every line of the diff. Back to [Review, apply and destroy](revi
 
 A changed path is a control file when any of these rules matches. Every comparison ignores case.
 **Names** match any component of the path, at any depth (`sub/dir/Makefile`, `makefile/x`).
-**Folders** match only the first component, at the repository root (`.github/…`, not `src/.github/…`).
+**Folders** match only the first component, at the repository root (`.github/…`, not `src/.github/…`)
+or at a [submodule](modes.md#submodules)'s root (`vendor/lib/.github/…` when `vendor/lib` is one).
 
 | Family | Folders at the root | Names at any depth |
 |---|---|---|
@@ -32,7 +33,8 @@ Paths that the snapshot import leaves out are flagged too, at any depth:
 Some changes are flagged whatever the path:
 
 - a symbolic link, a submodule or an executable file that is added, removed or changed, including a
-  symlink's new target, an executable script's new content and an executable bit;
+  symlink's new target, an executable script's new content and an executable bit (`apply` refuses a
+  submodule entry anyway: its commits exist only in the VM);
 - a `diff --git` header localvm cannot parse without ambiguity (Git quotes unusual names). The whole
   escaped header is then listed.
 

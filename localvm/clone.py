@@ -61,6 +61,12 @@ def start_point(repo: Path, revision: str, allow_dirty: bool) -> tuple[str, str]
     if commit != git(repo, 'rev-parse', '--verify', 'HEAD').decode().strip():
         raise Refusal('clone mode starts from the checked-out commit; check out the commit you want '
                       'on a branch, or use snapshot mode for another commit')
+    # A submodule's commits would stay in the VM: only the parent repository is fetched back.
+    for entry in filter(None, git(repo, 'ls-tree', '-r', '-z', commit).split(b'\0')):
+        if entry.startswith(b'160000 '):
+            path = json.dumps(entry.split(b'\t', 1)[1].decode('utf-8', 'backslashreplace'), ensure_ascii=True)
+            raise Refusal(f'clone mode does not support submodules ({path}); '
+                          'set "mode": "snapshot" in the configuration')
     try:
         branch = git(repo, 'symbolic-ref', '--quiet', '--short', 'HEAD').decode().strip()
     except Refusal:

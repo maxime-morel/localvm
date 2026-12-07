@@ -33,6 +33,14 @@ def instructions(state, runner='', commands=(), address=''):
             'A guest commit does not apply anything on the host, but the operator usually keeps your commits:',
             'each one becomes a host commit with your message, so commit coherent steps with clear messages.',
         ]
+        paths = ', '.join(s['path'] for s in state.get('submodules', []))
+        if paths:
+            lines += [
+                f'Git submodules imported as plain folders of this repository, without a .git of their own: {paths}.',
+                'Edit and commit their files here like any other: apply on the host turns that part of each commit',
+                'into a commit of the submodule\'s own repository. Do not run git submodule commands or create a',
+                'repository there.',
+            ]
     else:
         lines += [
             'Clone mode: commit completed work on a local VM branch; only commits are returned by review.',
