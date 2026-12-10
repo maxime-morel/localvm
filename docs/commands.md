@@ -115,6 +115,9 @@ agent and instance before opening the session.
   `--prompt TEXT` sends a first message.
 - **Without a terminal**, `agent` refuses before preparing anything; scripts use `prepare`, `create`
   and `agent-smoke`.
+- **Sign-in.** Codex needs `sbx secret set openai --oauth` first. Claude signs in with `/login` in
+  its first session; sbx keeps the sign-in for every VM (`sbx secret ls` shows `anthropic`), and
+  `agent-smoke` needs it.
 
 ### Codex terminal options
 

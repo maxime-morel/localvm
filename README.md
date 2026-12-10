@@ -19,13 +19,13 @@ coding agent kept away from their workstation.
 
 ## Quick start
 
-On Linux with KVM, [sbx](#requirements) v0.55.0 or later signed in (`sbx login`), Python ≥ 3.12 and Git:
+On Linux with KVM, [sbx](#requirements) v0.56.0 or later signed in (`sbx login`), Python ≥ 3.12 and Git:
 
 ```bash
 git clone https://github.com/maxime-morel/localvm.git ~/src/localvm
 ~/src/localvm/install.sh                  # links ~/.local/bin/localvm, adds bash completion
 localvm init-policy                       # once: deny-all network, sbx integrations and telemetry off
-sbx secret set anthropic --oauth          # Claude subscription sign-in (Codex: openai)
+sbx secret set openai --oauth             # Codex only: Claude asks for /login in its first session
 ~/src/localvm/examples/init-demo.sh "$HOME/localvm-demo"   # add --mode clone for clone mode
 cd ~/localvm-demo
 localvm doctor                            # one line per check, with the fix
@@ -92,7 +92,7 @@ Read Docker's own [isolation](https://docs.docker.com/ai/sandboxes/security/isol
 |---|---|
 | OS | Linux, x86_64 or arm64. Docker supports Ubuntu 24.04+ and does not support derivatives. Tested on Kubuntu 26.04. |
 | Virtualization | KVM, `/dev/kvm` readable and writable by your user (`kvm` group) |
-| sbx | **v0.55.0 or later**, last tested with v0.55.2; older versions are refused. On Ubuntu: Docker's apt repository, package `docker-sbx` ([updating sbx](docs/troubleshooting.md#updating-sbx)). |
+| sbx | **v0.56.0 or later**, last tested with v0.56.0; older versions are refused. On Ubuntu: Docker's apt repository, package `docker-sbx` ([updating sbx](docs/troubleshooting.md#updating-sbx)). |
 | Docker account | `sbx login` is required by Docker Sandboxes. |
 | Tools | Bash ≥ 4.4, Python ≥ 3.12 (standard library only), Git with your `user.name` and `user.email` set, `flock` (util-linux), `less` (optional), 12 GiB free |
 | Host Docker | Optional. If readable, its ID is compared with the VM's engine. |
