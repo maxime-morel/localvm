@@ -293,6 +293,15 @@ class LauncherTests(unittest.TestCase):
                 dev.create_guard(Path('/unused'), state)
             sbx.assert_not_called()
 
+    def test_only_a_claude_session_may_start_without_credential(self):
+        with patch.object(dev, 'credentials_check', return_value=False), \
+                patch.object(dev, 'sbx', return_value=b'{}'):
+            dev.require_agent_auth({'name': 'demo-a', 'agent': 'claude'}, session=True)
+            for state, session, message in (({'name': 'demo-a', 'agent': 'claude'}, False, '/login'),
+                                            ({'name': 'demo-a', 'agent': 'codex'}, True, 'openai --oauth')):
+                with self.subTest(state=state, session=session), self.assertRaisesRegex(snapshot.Refusal, message):
+                    dev.require_agent_auth(state, session=session)
+
     def test_codex_oauth_rejects_stale_api_provider_without_modifying_it(self):
         state = {'name': 'demo-a', 'agent': 'codex'}
         with patch.object(dev, 'credentials_check', return_value=True), \
@@ -422,15 +431,15 @@ class LauncherTests(unittest.TestCase):
 
 class VersionTests(unittest.TestCase):
     def test_sbx_older_than_the_minimum_or_unreadable_is_refused(self):
-        for line, accepted in ((b'sbx version v0.55.0 4e3a1998 (build 1)', True), (b'sbx version v0.55.12 x', True),
-                               (b'sbx version v1.0.0 x', True), (b'sbx version v0.54.1 x', False),
-                               (b'sbx version v0.9.0 x', False), (b'sbx version 0.55.0 x', False), (b'sbx', False)):
+        for line, accepted in ((b'sbx version v0.56.0 4e3a1998 (build 1)', True), (b'sbx version v0.56.12 x', True),
+                               (b'sbx version v1.0.0 x', True), (b'sbx version v0.55.2 x', False),
+                               (b'sbx version v0.9.0 x', False), (b'sbx version 0.56.0 x', False), (b'sbx', False)):
             with self.subTest(line=line), patch.object(dev.shutil, 'which', return_value='/usr/bin/sbx'), \
                     patch.object(dev, 'sbx', return_value=line):
                 if accepted:
                     self.assertEqual(dev.sbx_version(), line.decode())
                 else:
-                    with self.assertRaisesRegex(snapshot.Refusal, 'needs sbx v0.55.0 or later'):
+                    with self.assertRaisesRegex(snapshot.Refusal, 'needs sbx v0.56.0 or later'):
                         dev.sbx_version()
 
 
@@ -896,7 +905,7 @@ class DoctorTests(unittest.TestCase):
         with patch.object(host.platform, 'system', return_value='Linux'), \
                 patch.object(host.os, 'access', return_value=True), \
                 patch.object(dev, 'disk_free', return_value=50 * 1024**3), \
-                patch.object(dev, 'sbx_version', return_value='sbx version v0.55.0 abc'), \
+                patch.object(dev, 'sbx_version', return_value='sbx version v0.56.0 abc'), \
                 patch.object(dev, 'signed_in', return_value=signed), \
                 patch.object(dev, 'settings_fixes', return_value=settings), \
                 patch.object(dev, 'policy_check', side_effect=policy), \
@@ -931,6 +940,12 @@ class DoctorTests(unittest.TestCase):
             ok, lines = self.run_doctor()
         self.assertFalse(ok)
         self.assertIn('FAIL  environment: unset DOCKER_HOST; it could select another engine', lines)
+
+    def test_claude_without_sign_in_passes_because_its_session_asks_for_login(self):
+        ok, lines = self.run_doctor(oauth={'openai'})
+        self.assertTrue(ok)
+        self.assertIn('ok    claude sign-in: not yet; sign in with /login in the first localvm agent claude session',
+                      lines)
 
     def test_a_missing_configuration_is_one_failed_line_not_a_crash(self):
         self.path.unlink()

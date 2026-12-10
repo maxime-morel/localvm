@@ -683,9 +683,14 @@ def doctor(config_arg) -> bool:
             check('UDP feature', lambda: (dev.udp_check(config) is None, 'experimental UDP enabled'))
         for agent in sorted(config['agents']):
             service = dev.SERVICE[agent]
-            check(f'{agent} sign-in', lambda: (service in oauth, f'{service} OAuth stored in sbx' if service in oauth
-                                               else f'run sbx secret set {service} --oauth, or remove {agent} '
-                                                    'from "agents"'))
+            if service in oauth:
+                check(f'{agent} sign-in', lambda: (True, f'{service} OAuth stored in sbx'))
+            elif agent == 'claude':
+                check('claude sign-in', lambda: (True, 'not yet; sign in with /login in the first localvm agent '
+                                                       'claude session'))
+            else:
+                check(f'{agent} sign-in', lambda: (False, f'run sbx secret set {service} --oauth, or remove '
+                                                          f'{agent} from "agents"'))
     return failures == 0
 
 
@@ -924,7 +929,9 @@ def instance_operation(config, directory, state, operation, args):
         state['phase'] = 'ready'
         dev.save(directory, state)
     elif operation == 'auth':
-        dev.require_agent_auth(state)
+        if args not in ([], ['session']):
+            raise Refusal('unknown auth check')
+        dev.require_agent_auth(state, session=args == ['session'])
     elif operation == 'engine-check':
         # Internal: at create (one line) and before an agent session (silent). Without an
         # adapter localvm runs no Docker command in the VM, so there is nothing to check.
@@ -962,7 +969,7 @@ def instance_operation(config, directory, state, operation, args):
         message = None
         if '--' in extra:
             extra, message = extra[:extra.index('--')], extra[extra.index('--') + 1]
-        dev.require_agent_auth(state)
+        dev.require_agent_auth(state, session=True)
         dev.envelope(directory, state)
         # After a handoff, its first session's choices win; they are used once.
         once = handoff.session_once(directory, state)

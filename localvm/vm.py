@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Maxime Morel-Bailly
 # SPDX-License-Identifier: MIT
-"""Trusted host helpers around the Docker Sandboxes CLI (sbx v0.55.0 or later).
+"""Trusted host helpers around the Docker Sandboxes CLI (sbx v0.56.0 or later).
 
 They run from this checkout, never from agent-produced files. No host Docker
 mutation, environment-file lifecycle, MCP gateway or unreviewed change reaches the host.
@@ -29,7 +29,7 @@ SNAPSHOT_WORK = '/home/agent/workspace'
 # sbx --clone mounts the repository here read-only and clones it at the host path.
 CLONE_SOURCE = '/run/sandbox/source'
 # The oldest release this contract was verified with; later ones are accepted, earlier ones refused.
-MINIMUM = (0, 55, 0)
+MINIMUM = (0, 56, 0)
 # Destinations the official kits need for the agents themselves (observed with sbx 0.55.0).
 PROVIDERS = {'codex': {'api.openai.com:443', 'openai.com:443', 'auth.openai.com:443',
                        'chatgpt.com:443', 'files.openai.com:443', 'releases.openai.com:443'},
@@ -44,7 +44,8 @@ SETTINGS = {'ssh.agentForwardingEnabled': 'false', 'ssh.agentSocketPath': '',
             'browser.enabled': 'false', 'clipboard.imagePaste': 'false', 'clipboard.textCopy': 'false',
             'claude.chrome': 'false', 'claude.remoteControl': 'false',
             'env.rememberHostCommands': 'false', 'telemetry.disabled': 'true',
-            'mounts.allowSensitiveState': 'false', 'clone.originFromSource': 'false'}
+            'mounts.allowSensitiveState': 'false', 'clone.originFromSource': 'false',
+            'secret.allowPlaintextHTTP': 'none'}
 
 
 class CommandFailed(Refusal):
@@ -256,6 +257,8 @@ def credentials_check(state):
 
 
 SERVICE = {'claude': 'anthropic', 'codex': 'openai'}
+SIGN_IN = {'claude': 'sign in once with /login in a localvm agent claude session',
+           'codex': 'run sbx secret set openai --oauth in your terminal'}
 
 
 def dynamic(value):
@@ -303,9 +306,12 @@ def identifier(info):
     return value
 
 
-def require_agent_auth(state):
+def require_agent_auth(state, session=False):
+    """Claude signs in with /login inside its own session (sbx 0.56.0 has no host OAuth for it)."""
     if not credentials_check(state):
-        raise Refusal(f'no provider credential; run sbx secret set {SERVICE[state["agent"]]} --oauth in your terminal')
+        if state['agent'] == 'claude' and session:
+            return
+        raise Refusal(f'no provider credential; {SIGN_IN[state["agent"]]}')
     info = json.loads(sbx('inspect', state['name'], '--json'))
     if state['agent'] == 'codex' and str(info.get('auth_mode') or '').startswith('oauth'):
         code = ('import pathlib,tomllib,json; p=pathlib.Path.home()/".codex/config.toml"; '
