@@ -22,7 +22,7 @@ def clean_env() -> dict[str, str]:
     keep = ("HOME", "USER", "LOGNAME", "TERM", "LANG", "DISPLAY", "WAYLAND_DISPLAY",
             "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
     env = {k: os.environ[k] for k in keep if k in os.environ}
-    env.update(PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", SBX_NO_TELEMETRY="1", GIT_CONFIG_NOSYSTEM="1",
+    env.update(PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", GIT_CONFIG_NOSYSTEM="1",
                GIT_CONFIG_GLOBAL="/dev/null", GIT_TERMINAL_PROMPT="0", GIT_NO_REPLACE_OBJECTS="1")
     return env
 
