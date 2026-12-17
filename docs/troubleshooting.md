@@ -8,7 +8,7 @@ localvm needs sbx v0.56.0 or later: releases before v0.55.0 are affected by
 [CVE-2026-136998](https://docs.docker.com/security/security-announcements/), which let a modified
 kit send credentials managed by the sbx proxy to another destination, and v0.56.0 adds the
 `secret.allowPlaintextHTTP` setting that localvm requires to be `none` (credentials injected over
-HTTPS only). localvm was last tested with v0.56.0 and follows the releases of Docker's apt repository (stable channel, package `docker-sbx`).
+HTTPS only). localvm was last tested with v0.57.0 and follows the releases of Docker's apt repository (stable channel, package `docker-sbx`).
 It relies on JSON fields, flags and the rules the official kits add, which can change between
 releases: a newer release may be refused by a check, such as an unexpected VM network grant, until
 localvm supports it.
